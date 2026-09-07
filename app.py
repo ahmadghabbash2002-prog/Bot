@@ -11,6 +11,11 @@ from functools import lru_cache
 
 import requests
 from bs4 import BeautifulSoup
+try:
+    from rapidfuzz import fuzz
+    HAS_RAPIDFUZZ = True
+except ImportError:
+    HAS_RAPIDFUZZ = False
 from flask import Flask  # Added Flask dependency
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeDefault, BotCommandScopeAllChatAdministrators
 from telegram.ext import (
@@ -37,6 +42,13 @@ BOT_USERNAME = "A_222h2bot"
 
 DATA_FILE = "usyyebeisozndndhdid9e.json"
 BINBAZ_BASE = "https://binbaz.org.sa"
+
+# رابط سيرفر SearXNG الخاص بك (بدون / في النهاية) — احتياطي
+# مثال: https://your-searxng.onrender.com
+SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
+
+# مفتاح Brave Search API — المصدر الأساسي للبحث
+BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "")
 
 MAX_FATWA_LENGTH = 35000
 
@@ -129,9 +141,9 @@ def start_keyboard():
         [InlineKeyboardButton(text=name, url=url)] for name, url in channels
     ])
 
-def fetch_page(url: str, timeout=30) -> str:
+def fetch_page(url: str, timeout=30, params: Optional[dict] = None) -> str:
     try:
-        r = session.get(url, timeout=timeout)
+        r = session.get(url, timeout=timeout, params=params)
         r.raise_for_status()
         return r.text
     except Exception as e:
@@ -206,12 +218,190 @@ def extract_fatwa_details(url: str) -> Optional[Dict[str, Optional[str]]]:
 # ========== كاش يدوي ==========
 fatwa_cache = {}
 
-# ========== البحث (DuckDuckGo + Bing) ==========
-def search_binbaz(query: str) -> Optional[str]:
+# ========== الفهرس المحلي (المصدر الأساسي — بلا حدود وبلا اعتماد على أي طرف خارجي) ==========
+FATWAS_INDEX_FILE = "fatwas_index.json"
+_local_index: List[Dict[str, str]] = []
+
+# روابط قاعدة البيانات الجاهزة (تحتوي على السؤال والجواب الكامل لكل فتوى)
+FATWAS_DB_SOURCES = {
+    "نور على الدرب": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/nur_ealaa_aldarb.json",
+    "فتاوى الجامع الكبير": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/fatawaa_aljamie_alkabir.json",
+    "فتاوى الدروس": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/fatawaa_aldurus.json",
+}
+
+def load_local_index() -> bool:
+    """
+    يحمّل الفهرس المحلي من القرص. إن لم يكن الملف موجودًا، ينشئ ملفًا فارغًا بدلاً منه
+    (بدل أن يتوقف البوت بخطأ) ويعيد False ليتم إشعار المشرفين لاحقًا.
+    """
+    global _local_index
+    if os.path.exists(FATWAS_INDEX_FILE):
+        try:
+            with open(FATWAS_INDEX_FILE, "r", encoding="utf-8") as f:
+                _local_index = json.load(f)
+            logger.info(f"📂 تم تحميل الفهرس المحلي: {len(_local_index)} فتوى")
+            return True
+        except Exception as e:
+            logger.warning(f"فشل تحميل الفهرس المحلي: {e}")
+            _local_index = []
+            return False
+    else:
+        logger.warning("⚠️ ملف fatwas_index.json غير موجود — سيتم إنشاء ملف فارغ والإشعار")
+        _local_index = []
+        try:
+            with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
+                json.dump([], f, ensure_ascii=False)
+        except Exception as e:
+            logger.error(f"فشل إنشاء ملف الفهرس الفارغ: {e}")
+        return False
+
+def download_and_build_local_index() -> int:
+    """
+    يحمّل ملفات قاعدة البيانات الجاهزة من GitHub، يدمجها بصيغة موحدة،
+    يحفظها في fatwas_index.json، ويعيد تحميلها في الذاكرة فورًا.
+    يعيد عدد الفتاوى الكلي بعد الدمج.
+    """
+    global _local_index
+    merged = []
+
+    for name, url in FATWAS_DB_SOURCES.items():
+        logger.info(f"⬇️ تحميل: {name} من {url}")
+        try:
+            r = requests.get(url, timeout=120)
+            r.raise_for_status()
+            items = r.json()
+        except Exception as e:
+            logger.error(f"فشل تحميل {name}: {e}")
+            raise RuntimeError(f"فشل تحميل '{name}': {e}")
+
+        for item in items:
+            merged.append({
+                "title": item.get("title", ""),
+                "question": item.get("question", ""),
+                "answer": item.get("answer", ""),
+                "url": item.get("link", ""),
+                "audio": item.get("audio"),
+            })
+        logger.info(f"✅ {name}: {len(items)} فتوى")
+
+    with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
+        json.dump(merged, f, ensure_ascii=False, indent=1)
+
+    _local_index = merged
+    logger.info(f"🎉 تم بناء الفهرس المحلي بالكامل: {len(merged)} فتوى")
+    return len(merged)
+
+def search_local_index(query: str, min_score: int = 65) -> Optional[Dict[str, str]]:
+    """يبحث في الفهرس المحلي بمطابقة تقريبية للنص. يعيد الفتوى الكاملة (بجوابها) إن وُجد تطابق."""
+    if not _local_index:
+        return None
+
+    best_item = None
+    best_score = 0
+
+    for item in _local_index:
+        haystack = f"{item.get('title', '')} {item.get('question', '')}"
+        if HAS_RAPIDFUZZ:
+            score = fuzz.token_set_ratio(query, haystack)
+        else:
+            q_words = set(query.split())
+            h_words = set(haystack.split())
+            score = (len(q_words & h_words) / max(len(q_words), 1)) * 100
+
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item and best_score >= min_score:
+        logger.info(f"✅ الفهرس المحلي: تطابق بنسبة {best_score:.0f}% — {best_item.get('url')}")
+        return best_item
+
+    logger.info(f"الفهرس المحلي: أفضل تطابق كان {best_score:.0f}% (أقل من الحد الأدنى {min_score}%)")
+    return None
+
+# ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
+def search_binbaz_brave(query: str) -> Optional[str]:
+    """
+    يبحث عبر Brave Search API الرسمي.
+    يجب ضبط متغير البيئة BRAVE_API_KEY.
+    الخطة المجانية: ~2000 استعلام شهريًا.
+    """
+    if not BRAVE_API_KEY:
+        logger.warning("BRAVE_API_KEY غير مضبوط — تخطي البحث عبر Brave")
+        return None
+
+    search_term = f"{query} site:binbaz.org.sa"
+    endpoint = "https://api.search.brave.com/res/v1/web/search"
+    headers = {
+        "Accept": "application/json",
+        "X-Subscription-Token": BRAVE_API_KEY,
+    }
+    params = {"q": search_term, "count": 5}
+
+    try:
+        logger.info(f"🔍 Brave: {search_term}")
+        r = requests.get(endpoint, headers=headers, params=params, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        logger.warning(f"Brave search failed: {e}")
+        return None
+
+    results = (data.get("web", {}) or {}).get("results", [])
+    for item in results:
+        url = item.get("url", "")
+        if "binbaz.org.sa" in url:
+            logger.info(f"Brave found: {url}")
+            return url
+
+    logger.info("Brave: لا توجد نتائج من binbaz.org.sa لهذا الاستعلام")
+    return None
+
+# ========== البحث عبر SearXNG (احتياطي إذا فشل Brave أو انتهت حصته) ==========
+def search_binbaz_searxng(query: str) -> Optional[str]:
+    """
+    يبحث عبر سيرفر SearXNG ذاتي الاستضافة (JSON API).
+    يجب ضبط متغير البيئة SEARXNG_URL على رابط السيرفر، مثال:
+    SEARXNG_URL=https://your-searxng-instance.onrender.com
+    """
+    if not SEARXNG_URL:
+        logger.warning("SEARXNG_URL غير مضبوط — تخطي البحث عبر SearXNG")
+        return None
+
+    search_term = f"{query} site:binbaz.org.sa"
+    endpoint = f"{SEARXNG_URL}/search"
+    params = {
+        "q": search_term,
+        "format": "json",
+        "language": "ar",
+        "categories": "general",
+    }
+
+    try:
+        logger.info(f"🔍 SearXNG: {search_term}")
+        r = session.get(endpoint, params=params, timeout=15)
+        r.raise_for_status()
+        data = r.json()
+    except Exception as e:
+        logger.warning(f"SearXNG failed: {e}")
+        return None
+
+    results = data.get("results", [])
+    for item in results:
+        url = item.get("url", "")
+        if "binbaz.org.sa" in url:
+            logger.info(f"SearXNG found: {url}")
+            return url
+
+    logger.info("SearXNG: لا توجد نتائج من binbaz.org.sa لهذا الاستعلام")
+    return None
+
+# ========== البحث الاحتياطي (DuckDuckGo + Bing) — يُستخدم فقط إذا فشل SearXNG ==========
+def search_binbaz_fallback(query: str) -> Optional[str]:
     try:
         search_term = f"{query} ابن باز"
         ddg_url = f"https://html.duckduckgo.com/html/?q={quote(search_term)}"
-        logger.info(f"🔍 DuckDuckGo: {ddg_url}")
+        logger.info(f"🔍 DuckDuckGo (احتياطي): {ddg_url}")
         html = fetch_page(ddg_url, timeout=10)
         soup = BeautifulSoup(html, "html.parser")
         for a in soup.find_all("a", href=True):
@@ -230,7 +420,7 @@ def search_binbaz(query: str) -> Optional[str]:
     try:
         search_term = f"{query} ابن باز"
         bing_url = f"https://www.bing.com/search?q={quote(search_term)}"
-        logger.info(f"🔍 Bing: {bing_url}")
+        logger.info(f"🔍 Bing (احتياطي): {bing_url}")
         html = fetch_page(bing_url, timeout=10)
         soup = BeautifulSoup(html, "html.parser")
         for a in soup.select("li.b_algo h2 a"):
@@ -248,16 +438,41 @@ def search_binbaz(query: str) -> Optional[str]:
 
     return None
 
+def search_binbaz_online(query: str) -> Optional[str]:
+    """
+    يُستخدم فقط عند عدم وجود تطابق في الفهرس المحلي (فتوى جديدة لم تُفهرَس بعد).
+    ترتيب المحاولة: Brave → SearXNG → كشط احتياطي أخير.
+    """
+    url = search_binbaz_brave(query)
+    if url:
+        return url
+    url = search_binbaz_searxng(query)
+    if url:
+        return url
+    return search_binbaz_fallback(query)
+
 def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
     # التحقق من الكاش أولاً
     if query in fatwa_cache:
         logger.info(f"✅ وجد في الكاش: {query}")
         return fatwa_cache[query]
 
-    # 3 محاولات لنفس الصيغة
+    # 1) البحث المحلي أولًا — الجواب جاهز، بلا أي تصفح للموقع
+    local_hit = search_local_index(query)
+    if local_hit and (local_hit.get("answer") or "").strip():
+        details = {
+            "title": local_hit.get("title"),
+            "answer": local_hit.get("answer"),
+            "audio": local_hit.get("audio"),
+            "url": local_hit.get("url"),
+        }
+        fatwa_cache[query] = details
+        return details
+
+    # 2) لم يوجد تطابق محلي كافٍ → نبحث عبر الإنترنت (Brave/SearXNG/كشط احتياطي)
     for attempt_num in range(1, 4):
         logger.info(f"🔍 البحث عن: {query} (محاولة {attempt_num}/3)")
-        url = search_binbaz(query)
+        url = search_binbaz_online(query)
         if not url:
             if attempt_num < 3:
                 time.sleep(2)  # انتظار 2 ثانية قبل إعادة المحاولة
@@ -277,6 +492,18 @@ def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
 
 def get_cached_fatwa(query: str):
     return find_fatwa(query)
+
+async def notify_admins(bot, text: str):
+    """يرسل رسالة لكل المشرفين المسجّلين في ملف البيانات."""
+    data = load_data()
+    admins = set(map(int, data.get("admins", [])))
+    admins.add(OWNER_ID)
+    admins.add(PROTECTED_ADMIN_ID)
+    for admin_id in admins:
+        try:
+            await bot.send_message(chat_id=admin_id, text=text)
+        except Exception as e:
+            logger.warning(f"تعذر إشعار المشرف {admin_id}: {e}")
 
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -414,6 +641,23 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ========== أوامر المشرفين (بدون تغيير) ==========
 @admin_only
+async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = await update.message.reply_text("⏳ جارٍ تحميل قاعدة بيانات الفتاوى من المصدر... قد يستغرق دقيقة أو أكثر.")
+    try:
+        count = await asyncio.to_thread(download_and_build_local_index)
+        await msg.edit_text(f"✅ تم بناء الفهرس المحلي بنجاح!\nعدد الفتاوى: {count}\nالبحث الآن يعتمد على هذا الفهرس أولًا، بلا حاجة لتصفح الموقع.")
+    except Exception as e:
+        await msg.edit_text(f"❌ فشل التحميل: {e}\nحاول مرة أخرى لاحقًا.")
+
+@admin_only
+async def fatwas_db_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    count = len(_local_index)
+    if count:
+        await update.message.reply_text(f"📂 الفهرس المحلي محمّل حاليًا: {count} فتوى.")
+    else:
+        await update.message.reply_text("⚠️ لا يوجد فهرس محلي محمّل. استخدم /update_fatwas_db لبنائه.")
+
+@admin_only
 async def add_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not msg or not msg.text:
@@ -458,6 +702,10 @@ async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
 📂 بيانات البوت
 /sendfile - تحميل ملف بيانات البوت
 /updatefile - تحديث بيانات البوت من ملف
+
+📚 قاعدة بيانات الفتاوى
+/update_fatwas_db - تحميل/تحديث الفهرس المحلي للفتاوى (~19700 فتوى)
+/fatwas_db_status - عرض حالة الفهرس المحلي الحالي
 
 ℹ️ مساعدة
 /admin - هذه القائمة
@@ -623,6 +871,7 @@ def run_telegram_bot():
     
     # Pre-seed JSON system data structures before launching listeners
     load_data()
+    load_local_index()
     
     # Initialize the complete telegram application bundle
     bot_app = ApplicationBuilder().token(BOT_TOKEN).connect_timeout(30).read_timeout(30).build()
@@ -631,6 +880,8 @@ def run_telegram_bot():
     bot_app.add_handler(CommandHandler("start", start))
     bot_app.add_handler(MessageHandler(filters.ChatType.CHANNEL & filters.TEXT, channel_message))
     bot_app.add_handler(CommandHandler("admin", admin_commands))
+    bot_app.add_handler(CommandHandler("update_fatwas_db", update_fatwas_db))
+    bot_app.add_handler(CommandHandler("fatwas_db_status", fatwas_db_status))
     bot_app.add_handler(CommandHandler("sendfile", send_file_cmd))
     bot_app.add_handler(CommandHandler("updatefile", request_update_file))
     bot_app.add_handler(CommandHandler("add_users", add_users))
@@ -656,6 +907,15 @@ def run_telegram_bot():
         ]
         await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
         await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeAllChatAdministrators())
+
+        # إشعار المشرفين إن كان الفهرس المحلي غير موجود/فارغ عند الإقلاع
+        if not _local_index:
+            await notify_admins(
+                app_instance.bot,
+                "⚠️ لم يتم العثور على ملف قاعدة بيانات الفتاوى (fatwas_index.json).\n"
+                "تم إنشاء ملف فارغ تلقائيًا.\n"
+                "أرسل الأمر /update_fatwas_db لتحميل وبناء الفهرس الآن."
+            )
 
     bot_app.post_init = set_commands
 
