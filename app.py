@@ -255,6 +255,21 @@ def load_local_index() -> bool:
             logger.error(f"فشل إنشاء ملف الفهرس الفارغ: {e}")
         return False
 
+def _dedup_key(item: dict, source_name: str = "") -> str:
+    """
+    مفتاح فريد لمنع تكرار الفتاوى في الفهرس. يعتمد على الرابط أولًا،
+    وإن كان فارغًا (كما يحدث أحيانًا في بيانات المصدر) يعتمد على مُعرّف
+    الفتوى + المصدر بدل الرابط، لتفادي دمج فتاوى مختلفة عن طريق الخطأ.
+    """
+    link = (item.get("link") or item.get("url") or "").strip()
+    if link:
+        return link
+    fid = item.get("id")
+    if fid is not None:
+        return f"id:{source_name}:{fid}"
+    # كحل أخير: العنوان + بداية السؤال (نادر الحدوث)
+    return f"title:{item.get('title', '')}:{(item.get('question') or '')[:50]}"
+
 def download_and_build_local_index() -> int:
     """
     يحمّل ملفات قاعدة البيانات الجاهزة من GitHub، يدمجها بصيغة موحدة،
@@ -263,7 +278,7 @@ def download_and_build_local_index() -> int:
     """
     global _local_index
     merged = list(_local_index)  # الحفاظ على أي بيانات موجودة مسبقًا (مثلًا من زحف مجموع الفتاوى)
-    existing_urls = {item.get("url") for item in merged}
+    existing_keys = {_dedup_key(item) for item in merged}
 
     for name, url in FATWAS_DB_SOURCES.items():
         logger.info(f"⬇️ تحميل: {name} من {url}")
@@ -277,19 +292,19 @@ def download_and_build_local_index() -> int:
 
         added = 0
         for item in items:
-            link = item.get("link", "")
-            if link in existing_urls:
+            key = _dedup_key(item, source_name=name)
+            if key in existing_keys:
                 continue
             merged.append({
                 "title": item.get("title", ""),
                 "question": item.get("question", ""),
                 "answer": item.get("answer", ""),
-                "url": link,
+                "url": item.get("link", ""),
                 "audio": item.get("audio"),
             })
-            existing_urls.add(link)
+            existing_keys.add(key)
             added += 1
-        logger.info(f"✅ {name}: {added} فتوى جديدة")
+        logger.info(f"✅ {name}: {added} فتوى جديدة (من أصل {len(items)} في الملف المصدر)")
 
     with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, indent=1)
