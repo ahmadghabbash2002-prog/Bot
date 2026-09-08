@@ -216,8 +216,6 @@ def extract_fatwa_details(url: str) -> Optional[Dict[str, Optional[str]]]:
     }
 
 # ========== كاش يدوي ==========
-fatwa_cache = {}
-
 # ========== الفهرس المحلي (المصدر الأساسي — بلا حدود وبلا اعتماد على أي طرف خارجي) ==========
 FATWAS_INDEX_FILE = "fatwas_index.json"
 _local_index: List[Dict[str, str]] = []
@@ -573,11 +571,6 @@ def search_binbaz_online(query: str) -> Optional[str]:
     return search_binbaz_fallback(query)
 
 def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
-    # التحقق من الكاش أولاً
-    if query in fatwa_cache:
-        logger.info(f"✅ وجد في الكاش: {query}")
-        return fatwa_cache[query]
-
     # 1) البحث المحلي أولًا — الجواب جاهز غالبًا، بلا أي تصفح للموقع
     local_hit = search_local_index(query)
     if local_hit:
@@ -588,14 +581,12 @@ def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
                 "audio": local_hit.get("audio"),
                 "url": local_hit.get("url"),
             }
-            fatwa_cache[query] = details
             return details
         # تطابق محلي بلا جواب مُخزَّن (فتاوى مجموع الفتاوى المزحوفة حديثًا) → نجلب صفحته مباشرة
         elif local_hit.get("url"):
             try:
                 details = extract_fatwa_details(local_hit["url"])
                 if details and (details.get("title") or details.get("answer")):
-                    fatwa_cache[query] = details
                     return details
             except Exception as e:
                 logger.warning(f"فشل جلب صفحة التطابق المحلي: {e}")
@@ -612,7 +603,6 @@ def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
         try:
             details = extract_fatwa_details(url)
             if details and (details.get("title") or details.get("answer")):
-                fatwa_cache[query] = details  # تخزين النتيجة الناجحة فقط
                 return details
         except Exception as e:
             logger.warning(f"Extraction error: {e}")
@@ -772,6 +762,28 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ========== أوامر المشرفين (بدون تغيير) ==========
 @admin_only
+async def export_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not os.path.exists(FATWAS_INDEX_FILE) or not _local_index:
+        await update.message.reply_text("⚠️ لا يوجد فهرس محلي حاليًا لتصديره.")
+        return
+    await update.message.reply_text(f"⏳ جارٍ إرسال الملف ({len(_local_index)} فتوى)...")
+    try:
+        with open(FATWAS_INDEX_FILE, "rb") as f:
+            await update.message.reply_document(
+                document=f,
+                filename="fatwas_index.json",
+                caption=(
+                    "هذا ملف الفهرس الحالي. لجعله دائمًا (لا يُفقد عند إعادة النشر):\n"
+                    "١) نزّل هذا الملف\n"
+                    "٢) ضعه في نفس مجلد bot.py داخل مستودعك على GitHub\n"
+                    "٣) ادفعه (commit + push) وأعد النشر\n"
+                    "بعدها سيكون الفهرس موجودًا تلقائيًا مع كل نشر جديد، بلا حاجة لإعادة السحب."
+                )
+            )
+    except Exception as e:
+        await update.message.reply_text(f"❌ فشل إرسال الملف: {e}")
+
+@admin_only
 async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
     if not os.path.exists(FATWAS_INDEX_FILE):
@@ -883,6 +895,7 @@ async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /update_fatwas_db - تحميل/تحديث الفهرس من GitHub (نور على الدرب + الدروس + الجامع الكبير)
 /update_majmou_fatawa - زحف قسم "مجموع الفتاوى" مباشرة من الموقع (أبطأ، لكنه يكمّل الفهرس)
 /fatwas_db_status - عرض حالة الفهرس المحلي الحالي
+/export_fatwas_db - تصدير الفهرس الحالي كملف (لرفعه للمستودع فيصبح دائمًا)
 
 ℹ️ مساعدة
 /admin - هذه القائمة
@@ -1060,6 +1073,7 @@ def run_telegram_bot():
     bot_app.add_handler(CommandHandler("update_fatwas_db", update_fatwas_db))
     bot_app.add_handler(CommandHandler("update_majmou_fatawa", update_majmou_fatawa))
     bot_app.add_handler(CommandHandler("fatwas_db_status", fatwas_db_status))
+    bot_app.add_handler(CommandHandler("export_fatwas_db", export_fatwas_db))
     bot_app.add_handler(CommandHandler("sendfile", send_file_cmd))
     bot_app.add_handler(CommandHandler("updatefile", request_update_file))
     bot_app.add_handler(CommandHandler("add_users", add_users))
@@ -1087,13 +1101,35 @@ def run_telegram_bot():
         await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeAllChatAdministrators())
 
         # إشعار المشرفين إن كان الفهرس المحلي غير موجود/فارغ عند الإقلاع
+        # + إعادة بنائه تلقائيًا في الخلفية بدل انتظار تدخل يدوي في كل مرة
         if not _local_index:
             await notify_admins(
                 app_instance.bot,
                 "⚠️ لم يتم العثور على ملف قاعدة بيانات الفتاوى (fatwas_index.json).\n"
-                "تم إنشاء ملف فارغ تلقائيًا.\n"
-                "أرسل الأمر /update_fatwas_db لتحميل وبناء الفهرس الآن."
+                "على الأرجح لأن القرص مؤقت (يُمسح عند كل إعادة نشر على Render).\n"
+                "جارٍ إعادة بنائه تلقائيًا الآن في الخلفية (قد يأخذ دقائق)...\n\n"
+                "💡 نصيحة دائمة: أرسل /export_fatwas_db لاحقًا وأضف الملف الناتج لمستودعك "
+                "حتى لا يتكرر هذا عند كل نشر."
             )
+
+            async def _auto_rebuild():
+                try:
+                    count = await asyncio.to_thread(download_and_build_local_index)
+                    await notify_admins(app_instance.bot, f"✅ إعادة البناء التلقائي (الجزء السريع): {count} فتوى.")
+                except Exception as e:
+                    await notify_admins(app_instance.bot, f"❌ فشل إعادة البناء التلقائي (الجزء السريع): {e}")
+                    return
+                try:
+                    added = await asyncio.to_thread(crawl_majmou_fatawa)
+                    await notify_admins(
+                        app_instance.bot,
+                        f"✅ إعادة البناء التلقائي (مجموع الفتاوى): {added} فتوى جديدة.\n"
+                        f"إجمالي الفهرس الآن: {len(_local_index)}"
+                    )
+                except Exception as e:
+                    await notify_admins(app_instance.bot, f"❌ فشل زحف مجموع الفتاوى تلقائيًا: {e}")
+
+            asyncio.create_task(_auto_rebuild())
 
     bot_app.post_init = set_commands
 
