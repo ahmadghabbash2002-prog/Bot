@@ -262,7 +262,8 @@ def download_and_build_local_index() -> int:
     يعيد عدد الفتاوى الكلي بعد الدمج.
     """
     global _local_index
-    merged = []
+    merged = list(_local_index)  # الحفاظ على أي بيانات موجودة مسبقًا (مثلًا من زحف مجموع الفتاوى)
+    existing_urls = {item.get("url") for item in merged}
 
     for name, url in FATWAS_DB_SOURCES.items():
         logger.info(f"⬇️ تحميل: {name} من {url}")
@@ -274,15 +275,21 @@ def download_and_build_local_index() -> int:
             logger.error(f"فشل تحميل {name}: {e}")
             raise RuntimeError(f"فشل تحميل '{name}': {e}")
 
+        added = 0
         for item in items:
+            link = item.get("link", "")
+            if link in existing_urls:
+                continue
             merged.append({
                 "title": item.get("title", ""),
                 "question": item.get("question", ""),
                 "answer": item.get("answer", ""),
-                "url": item.get("link", ""),
+                "url": link,
                 "audio": item.get("audio"),
             })
-        logger.info(f"✅ {name}: {len(items)} فتوى")
+            existing_urls.add(link)
+            added += 1
+        logger.info(f"✅ {name}: {added} فتوى جديدة")
 
     with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
         json.dump(merged, f, ensure_ascii=False, indent=1)
@@ -291,20 +298,119 @@ def download_and_build_local_index() -> int:
     logger.info(f"🎉 تم بناء الفهرس المحلي بالكامل: {len(merged)} فتوى")
     return len(merged)
 
-def search_local_index(query: str, min_score: int = 65) -> Optional[Dict[str, str]]:
-    """يبحث في الفهرس المحلي بمطابقة تقريبية للنص. يعيد الفتوى الكاملة (بجوابها) إن وُجد تطابق."""
+def crawl_majmou_fatawa(progress_cb=None) -> int:
+    """
+    يزحف مباشرة على قسم 'مجموع الفتاوى' (kind=1) من موقع binbaz.org.sa
+    — القسم الوحيد غير المتوفر في قاعدة بيانات GitHub الجاهزة.
+    يستخرج فقط العنوان/السؤال/الرابط (بدون الجواب الكامل، لأن جلب كل صفحة
+    فتوى على حدة لآلاف الفتاوى بطيء جدًا) — الجواب يُجلب لاحقًا تلقائيًا
+    عند الحاجة الفعلية (عند تطابق سؤال المستخدم مع هذه الفتوى تحديدًا).
+    """
+    global _local_index
+    existing_urls = {item.get("url") for item in _local_index}
+    added_total = 0
+
+    try:
+        r = session.get(f"{BINBAZ_BASE}/fatwas/kind/1", timeout=30)
+        r.raise_for_status()
+    except Exception as e:
+        raise RuntimeError(f"تعذر الوصول لقسم مجموع الفتاوى: {e}")
+
+    soup = BeautifulSoup(r.text, "html.parser")
+    max_page = 1
+    for a in soup.find_all("a", href=True):
+        m = re.search(r"[?&]page=(\d+)", a["href"])
+        if m:
+            max_page = max(max_page, int(m.group(1)))
+
+    logger.info(f"📖 مجموع الفتاوى: {max_page} صفحة سيتم زحفها")
+
+    for page in range(1, max_page + 1):
+        url = f"{BINBAZ_BASE}/fatwas/kind/1?page={page}"
+        try:
+            r = session.get(url, timeout=30)
+            r.raise_for_status()
+        except Exception as e:
+            logger.warning(f"فشل جلب صفحة {page}: {e}")
+            continue
+
+        page_soup = BeautifulSoup(r.text, "html.parser")
+        for heading in page_soup.find_all(["h1", "h2"]):
+            link = heading.find("a", href=True)
+            if not link or "/fatwas/" not in link["href"]:
+                continue
+            title = clean_text(link.get_text(" ", strip=True))
+            href = link["href"]
+            if href.startswith("/"):
+                href = BINBAZ_BASE + href
+            if href in existing_urls:
+                continue
+
+            question = ""
+            sibling = heading.find_next_sibling()
+            hops = 0
+            while sibling and hops < 4:
+                if sibling.name == "p":
+                    txt = clean_text(sibling.get_text(" ", strip=True))
+                    if txt:
+                        question = txt
+                        break
+                sibling = sibling.find_next_sibling()
+                hops += 1
+
+            _local_index.append({"title": title, "question": question, "answer": "", "url": href, "audio": None})
+            existing_urls.add(href)
+            added_total += 1
+
+        if progress_cb and page % 20 == 0:
+            progress_cb(page, max_page, added_total)
+        time.sleep(0.5)
+
+    with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
+        json.dump(_local_index, f, ensure_ascii=False, indent=1)
+
+    logger.info(f"🎉 تم زحف مجموع الفتاوى: {added_total} فتوى جديدة")
+    return added_total
+
+def normalize_arabic(text: str) -> str:
+    """تطبيع النص العربي لتحسين دقة المطابقة: إزالة التشكيل، توحيد الألف والهمزات والتاء المربوطة."""
+    if not text:
+        return ""
+    text = re.sub(r"[\u064B-\u065F\u0670]", "", text)  # إزالة التشكيل
+    text = re.sub(r"[إأآا]", "ا", text)
+    text = re.sub(r"ى", "ي", text)
+    text = re.sub(r"ة", "ه", text)
+    text = re.sub(r"ؤ", "و", text)
+    text = re.sub(r"ئ", "ي", text)
+    text = re.sub(r"ـ+", "", text)  # التطويل
+    text = re.sub(r"[^\w\s]", " ", text)  # إزالة علامات الترقيم
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+def search_local_index(query: str, min_score: int = 88) -> Optional[Dict[str, str]]:
+    """
+    يبحث في الفهرس المحلي بمطابقة تقريبية بعد تطبيع النص العربي.
+    العتبة عالية عمدًا (88) لتفادي اختيار فتوى "قريبة الموضوع" لكنها ليست المقصودة —
+    أي تطابق أضعف من ذلك يُترك للبحث عبر الإنترنت بدل تخمين إجابة خاطئة.
+    """
     if not _local_index:
         return None
 
+    q_norm = normalize_arabic(query)
     best_item = None
     best_score = 0
 
     for item in _local_index:
-        haystack = f"{item.get('title', '')} {item.get('question', '')}"
+        q_field = normalize_arabic(item.get("question", ""))
+        t_field = normalize_arabic(item.get("title", ""))
+
         if HAS_RAPIDFUZZ:
-            score = fuzz.token_set_ratio(query, haystack)
+            score_q = fuzz.token_set_ratio(q_norm, q_field) if q_field else 0
+            score_t = fuzz.token_set_ratio(q_norm, t_field) if t_field else 0
+            score = max(score_q, score_t)
         else:
-            q_words = set(query.split())
+            haystack = f"{t_field} {q_field}"
+            q_words = set(q_norm.split())
             h_words = set(haystack.split())
             score = (len(q_words & h_words) / max(len(q_words), 1)) * 100
 
@@ -316,7 +422,7 @@ def search_local_index(query: str, min_score: int = 65) -> Optional[Dict[str, st
         logger.info(f"✅ الفهرس المحلي: تطابق بنسبة {best_score:.0f}% — {best_item.get('url')}")
         return best_item
 
-    logger.info(f"الفهرس المحلي: أفضل تطابق كان {best_score:.0f}% (أقل من الحد الأدنى {min_score}%)")
+    logger.info(f"الفهرس المحلي: أفضل تطابق كان {best_score:.0f}% (أقل من الحد الأدنى {min_score}%) — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
@@ -457,17 +563,27 @@ def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
         logger.info(f"✅ وجد في الكاش: {query}")
         return fatwa_cache[query]
 
-    # 1) البحث المحلي أولًا — الجواب جاهز، بلا أي تصفح للموقع
+    # 1) البحث المحلي أولًا — الجواب جاهز غالبًا، بلا أي تصفح للموقع
     local_hit = search_local_index(query)
-    if local_hit and (local_hit.get("answer") or "").strip():
-        details = {
-            "title": local_hit.get("title"),
-            "answer": local_hit.get("answer"),
-            "audio": local_hit.get("audio"),
-            "url": local_hit.get("url"),
-        }
-        fatwa_cache[query] = details
-        return details
+    if local_hit:
+        if (local_hit.get("answer") or "").strip():
+            details = {
+                "title": local_hit.get("title"),
+                "answer": local_hit.get("answer"),
+                "audio": local_hit.get("audio"),
+                "url": local_hit.get("url"),
+            }
+            fatwa_cache[query] = details
+            return details
+        # تطابق محلي بلا جواب مُخزَّن (فتاوى مجموع الفتاوى المزحوفة حديثًا) → نجلب صفحته مباشرة
+        elif local_hit.get("url"):
+            try:
+                details = extract_fatwa_details(local_hit["url"])
+                if details and (details.get("title") or details.get("answer")):
+                    fatwa_cache[query] = details
+                    return details
+            except Exception as e:
+                logger.warning(f"فشل جلب صفحة التطابق المحلي: {e}")
 
     # 2) لم يوجد تطابق محلي كافٍ → نبحث عبر الإنترنت (Brave/SearXNG/كشط احتياطي)
     for attempt_num in range(1, 4):
@@ -642,12 +758,57 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ========== أوامر المشرفين (بدون تغيير) ==========
 @admin_only
 async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
+    if not os.path.exists(FATWAS_INDEX_FILE):
+        load_local_index()
+
+    starter_id = update.effective_user.id
     msg = await update.message.reply_text("⏳ جارٍ تحميل قاعدة بيانات الفتاوى من المصدر... قد يستغرق دقيقة أو أكثر.")
     try:
         count = await asyncio.to_thread(download_and_build_local_index)
-        await msg.edit_text(f"✅ تم بناء الفهرس المحلي بنجاح!\nعدد الفتاوى: {count}\nالبحث الآن يعتمد على هذا الفهرس أولًا، بلا حاجة لتصفح الموقع.")
+        success_text = f"✅ نجح سحب قاعدة بيانات الفتاوى.\nعدد الفتاوى الكلي في الفهرس الآن: {count}"
+        await msg.edit_text(success_text)
+        # إشعار بقية المشرفين أيضًا (بخلاف من أرسل الأمر، فهو يرى الرسالة مباشرة أعلاه)
+        data = load_data()
+        admins = set(map(int, data.get("admins", []))) | {OWNER_ID, PROTECTED_ADMIN_ID}
+        admins.discard(starter_id)
+        for admin_id in admins:
+            try:
+                await context.bot.send_message(chat_id=admin_id, text=f"ℹ️ {success_text}")
+            except Exception as e:
+                logger.warning(f"تعذر إشعار المشرف {admin_id}: {e}")
     except Exception as e:
-        await msg.edit_text(f"❌ فشل التحميل: {e}\nحاول مرة أخرى لاحقًا.")
+        fail_text = f"❌ فشل سحب قاعدة بيانات الفتاوى.\nالسبب: {e}"
+        await msg.edit_text(fail_text)
+        await notify_admins(context.bot, f"⚠️ {fail_text}\n(حاول /update_fatwas_db مرة أخرى)")
+
+@admin_only
+async def update_majmou_fatawa(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
+    if not os.path.exists(FATWAS_INDEX_FILE):
+        load_local_index()
+
+    starter_id = update.effective_user.id
+    msg = await update.message.reply_text(
+        "⏳ جارٍ زحف قسم 'مجموع الفتاوى' مباشرة من الموقع...\n"
+        "هذا يأخذ وقتًا أطول (قد يصل لعدة دقائق) لأنه يزحف صفحة تلو الأخرى من binbaz.org.sa."
+    )
+    try:
+        added = await asyncio.to_thread(crawl_majmou_fatawa)
+        success_text = f"✅ نجح زحف قسم مجموع الفتاوى.\nفتاوى جديدة أُضيفت: {added}\nإجمالي الفهرس الآن: {len(_local_index)}"
+        await msg.edit_text(success_text)
+        data = load_data()
+        admins = set(map(int, data.get("admins", []))) | {OWNER_ID, PROTECTED_ADMIN_ID}
+        admins.discard(starter_id)
+        for admin_id in admins:
+            try:
+                await context.bot.send_message(chat_id=admin_id, text=f"ℹ️ {success_text}")
+            except Exception as e:
+                logger.warning(f"تعذر إشعار المشرف {admin_id}: {e}")
+    except Exception as e:
+        fail_text = f"❌ فشل زحف قسم مجموع الفتاوى.\nالسبب: {e}"
+        await msg.edit_text(fail_text)
+        await notify_admins(context.bot, f"⚠️ {fail_text}\n(حاول /update_majmou_fatawa مرة أخرى)")
 
 @admin_only
 async def fatwas_db_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -704,7 +865,8 @@ async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /updatefile - تحديث بيانات البوت من ملف
 
 📚 قاعدة بيانات الفتاوى
-/update_fatwas_db - تحميل/تحديث الفهرس المحلي للفتاوى (~19700 فتوى)
+/update_fatwas_db - تحميل/تحديث الفهرس من GitHub (نور على الدرب + الدروس + الجامع الكبير)
+/update_majmou_fatawa - زحف قسم "مجموع الفتاوى" مباشرة من الموقع (أبطأ، لكنه يكمّل الفهرس)
 /fatwas_db_status - عرض حالة الفهرس المحلي الحالي
 
 ℹ️ مساعدة
@@ -881,6 +1043,7 @@ def run_telegram_bot():
     bot_app.add_handler(MessageHandler(filters.ChatType.CHANNEL & filters.TEXT, channel_message))
     bot_app.add_handler(CommandHandler("admin", admin_commands))
     bot_app.add_handler(CommandHandler("update_fatwas_db", update_fatwas_db))
+    bot_app.add_handler(CommandHandler("update_majmou_fatawa", update_majmou_fatawa))
     bot_app.add_handler(CommandHandler("fatwas_db_status", fatwas_db_status))
     bot_app.add_handler(CommandHandler("sendfile", send_file_cmd))
     bot_app.add_handler(CommandHandler("updatefile", request_update_file))
