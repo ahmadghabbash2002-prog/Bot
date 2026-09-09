@@ -36,6 +36,7 @@ asyncio.set_event_loop(loop)
 
 # ========== CONFIG ========== 
 BOT_TOKEN = "8805438377:AAGq8SzkRmbweSGbKqShFQrZriIpW1G5U0I"
+DEEPSEEK_API_KEY = "sk-91330dbbe7c14691b87b4d30c977ead6m"
 OWNER_ID = 7517892177
 PROTECTED_ADMIN_ID = 8518959681
 BOT_USERNAME = "A_222h2bot"
@@ -400,18 +401,23 @@ def normalize_arabic(text: str) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
-def search_local_index(query: str, min_score: int = 88) -> Optional[Dict[str, str]]:
+def strip_ruling_prefix(text: str) -> str:
+    """إزالة عبارة 'ما حكم' أو 'حكم' من بداية السؤال قبل البحث، ليتم البحث بالموضوع فقط."""
+    t = text.strip()
+    t = re.sub(r"^(ما\s+حكم|حكم)\s+", "", t)
+    return t.strip() or text.strip()
+
+def get_local_candidates(query: str, min_score: int = 75) -> List[Dict[str, str]]:
     """
-    يبحث في الفهرس المحلي بمطابقة تقريبية بعد تطبيع النص العربي.
-    العتبة عالية عمدًا (88) لتفادي اختيار فتوى "قريبة الموضوع" لكنها ليست المقصودة —
-    أي تطابق أضعف من ذلك يُترك للبحث عبر الإنترنت بدل تخمين إجابة خاطئة.
+    يعيد كل الفتاوى التي تتجاوز عتبة التشابه النصي الأدنى — بلا تحديد عدد ثابت،
+    فقد تكون النتيجة أقل من ذلك أو أكثر حسب عدد الفتاوى القريبة فعليًا من السؤال.
+    تُستخدم هذه القائمة لاحقًا كمُدخل لـ DeepSeek ليختار الأدق دلاليًا بينها.
     """
     if not _local_index:
-        return None
+        return []
 
-    q_norm = normalize_arabic(query)
-    best_item = None
-    best_score = 0
+    q_norm = normalize_arabic(strip_ruling_prefix(query))
+    scored = []
 
     for item in _local_index:
         q_field = normalize_arabic(item.get("question", ""))
@@ -427,15 +433,83 @@ def search_local_index(query: str, min_score: int = 88) -> Optional[Dict[str, st
             h_words = set(haystack.split())
             score = (len(q_words & h_words) / max(len(q_words), 1)) * 100
 
-        if score > best_score:
-            best_score = score
-            best_item = item
+        if score >= min_score:
+            scored.append((score, item))
 
-    if best_item and best_score >= min_score:
-        logger.info(f"✅ الفهرس المحلي: تطابق بنسبة {best_score:.0f}% — {best_item.get('url')}")
-        return best_item
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [item for score, item in scored]
 
-    logger.info(f"الفهرس المحلي: أفضل تطابق كان {best_score:.0f}% (أقل من الحد الأدنى {min_score}%) — سيتم البحث عبر الإنترنت")
+
+def ai_pick_fatwa(query: str, candidates: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """
+    يرسل السؤال + قائمة مختصرة من الفتاوى المرشحة (عناوين/أسئلة فقط، بلا الأجوبة الكاملة)
+    إلى DeepSeek، ليختار الفتوى الأدق دلاليًا من بين المرشحين. يعيد الفتوى المختارة أو None
+    إن لم توجد فتوى مطابقة فعلًا بينهم.
+    """
+    if not DEEPSEEK_API_KEY or not candidates:
+        return None
+
+    numbered = "\n".join(
+        f"{i+1}. العنوان: {c.get('title','')} | السؤال: {c.get('question','')[:150]}"
+        for i, c in enumerate(candidates)
+    )
+
+    prompt = (
+        "سؤال المستخدم:\n"
+        f"{query}\n\n"
+        "قائمة فتاوى مرشحة (مرقّمة):\n"
+        f"{numbered}\n\n"
+        "أي رقم من القائمة يطابق سؤال المستخدم فعليًا وبدقة (وليس فقط قريبًا في الموضوع)؟\n"
+        "أجب برقم واحد فقط. إن لم يكن أي منها يطابق السؤال فعليًا، أجب بـ 0 فقط. "
+        "لا تكتب أي شرح أو نص إضافي، فقط الرقم."
+    )
+
+    try:
+        r = requests.post(
+            "https://api.deepseek.com/chat/completions",
+            headers={
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "deepseek-chat",
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0,
+                "max_tokens": 10,
+            },
+            timeout=20,
+        )
+        r.raise_for_status()
+        reply = r.json()["choices"][0]["message"]["content"].strip()
+        m = re.search(r"\d+", reply)
+        if not m:
+            return None
+        idx = int(m.group())
+        if idx == 0 or idx > len(candidates):
+            logger.info(f"🤖 DeepSeek: لا يوجد تطابق فعلي بين المرشحين (رد: {reply})")
+            return None
+        chosen = candidates[idx - 1]
+        logger.info(f"🤖 DeepSeek اختار: {chosen.get('title')}")
+        return chosen
+    except Exception as e:
+        logger.warning(f"DeepSeek فشل: {e}")
+        return None
+
+def search_local_index(query: str) -> Optional[Dict[str, str]]:
+    """
+    المرحلة الأولى: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت).
+    المرحلة الثانية: DeepSeek يختار الأدق دلاليًا من بين هذه القائمة.
+    """
+    candidates = get_local_candidates(query, min_score=75)
+    if not candidates:
+        logger.info("الفهرس المحلي: لا يوجد أي مرشح قريب — سيتم البحث عبر الإنترنت")
+        return None
+
+    chosen = ai_pick_fatwa(query, candidates)
+    if chosen:
+        return chosen
+
+    logger.info("لم يُحسم تطابق واضح عبر DeepSeek بين المرشحين المحليين — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
@@ -571,7 +645,7 @@ def search_binbaz_online(query: str) -> Optional[str]:
     return search_binbaz_fallback(query)
 
 def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
-    # 1) البحث المحلي أولًا — الجواب جاهز غالبًا، بلا أي تصفح للموقع
+    # 1) البحث المحلي أولًا (تصفية نصية + DeepSeek للاختيار الدلالي) — الجواب جاهز غالبًا
     local_hit = search_local_index(query)
     if local_hit:
         if (local_hit.get("answer") or "").strip():
@@ -748,6 +822,11 @@ async def handle_question(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     if text.lower() in [g.lower() for g in greetings]:
         await update.message.reply_text("أهلاً بك! أرسل سؤالك الشرعي وسأبحث لك عن إجابة من موقع الشيخ ابن باز.")
+        return
+
+    too_vague = ["حكم", "ما حكم", "ماحكم", "ما الحكم"]
+    if normalize_arabic(text) in [normalize_arabic(v) for v in too_vague]:
+        await update.message.reply_text("سؤالك غير مكتمل. اكتب حكم ماذا بالتحديد؟")
         return
 
     await send_fatwa_flow(chat.id, context, text, update.message.message_id)
