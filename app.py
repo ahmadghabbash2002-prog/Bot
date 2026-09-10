@@ -781,7 +781,7 @@ async def send_fatwa_flow(chat_id, context: ContextTypes.DEFAULT_TYPE, query: st
         result = None
 
     if not result:
-        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى.")
+        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى للسؤال.")
         return
 
     title = result.get("title") or "السؤال"
@@ -789,7 +789,7 @@ async def send_fatwa_flow(chat_id, context: ContextTypes.DEFAULT_TYPE, query: st
     url = result.get("url") or ""
 
     if len(answer) > MAX_FATWA_LENGTH:
-        await progress_msg.edit_text("هذا لا يبدو سؤالًا شرعيًا. جرّب صياغة أخرى، أو أرسل سؤالك الشرعي وسأبحث لك عن إجابة.")
+        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى للسؤال.")
         return
 
     await progress_msg.delete()
