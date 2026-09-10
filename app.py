@@ -440,25 +440,67 @@ def get_local_candidates(query: str, min_score: int = 75) -> List[Dict[str, str]
     return [item for score, item in scored]
 
 
-def ai_find_fatwa_title(query: str) -> Optional[str]:
-    """
-    يرسل سؤال المستخدم لواجهة Kimi (عبر GET) ويطلب منه البحث في موقع binbaz.org.sa
-    وإرجاع عنوان الفتوى المطابقة فقط (بلا أي نص إضافي). يعيد العنوان النصي أو None.
-    """
-    prompt = (
-        f"ابحث في موقع binbaz.org.sa عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
-        "أرسل لي فقط عنوان الفتوى كما هو مكتوب في الموقع، بلا أي شرح أو نص إضافي. "
-        "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
+def _build_kimi_prompt(query: str, candidates: List[Dict[str, str]], extra_chars: int) -> str:
+    lines = []
+    for i, c in enumerate(candidates):
+        title = c.get("title", "")
+        line = f"{i+1}. {title}"
+        if extra_chars > 0:
+            snippet = (c.get("question") or "")[:extra_chars]
+            if snippet:
+                line += f" — {snippet}"
+        lines.append(line)
+    block = "\n".join(lines)
+    return (
+        f"سؤال المستخدم: {query}\n\n"
+        f"قائمة عناوين فتاوى مرشحة:\n{block}\n\n"
+        "اختر العنوان الوحيد الأدق لسؤال المستخدم من القائمة أعلاه، وأرسل لي هذا العنوان "
+        "كما هو مكتوب تمامًا بلا أي إضافة. إن لم يطابق أي عنوان السؤال فعليًا، أرسل فقط: لا يوجد"
     )
+
+def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """
+    يرسل السؤال + عناوين الفتاوى المرشحة (مع أكبر عدد ممكن من أحرف السؤال الإضافية
+    طالما يبقى الطلب ضمن حد آمن لطول رابط GET) إلى Kimi، ليختار العنوان الأدق دلاليًا.
+    """
+    if not candidates:
+        return None
+
+    MAX_TOTAL = 6000  # حد آمن لطول رابط GET الكلي
+    OVERHEAD = 350     # هامش لرابط الـ API + معامل model + ترميز URL التقريبي
+
+    chosen_candidates = candidates
+    chosen_prompt = None
+    for extra_chars in (120, 80, 50, 25, 0):
+        prompt = _build_kimi_prompt(query, chosen_candidates, extra_chars)
+        if OVERHEAD + len(prompt) <= MAX_TOTAL:
+            chosen_prompt = prompt
+            break
+
+    if chosen_prompt is None:
+        # حتى العناوين وحدها (بلا أي أحرف إضافية) أطول من الحد المسموح
+        # → نقتصر تدريجيًا على أقل عدد من العناوين يضمن نجاح الطلب دائمًا
+        trimmed = list(candidates)
+        while trimmed:
+            prompt = _build_kimi_prompt(query, trimmed, 0)
+            if OVERHEAD + len(prompt) <= MAX_TOTAL:
+                chosen_prompt = prompt
+                chosen_candidates = trimmed
+                break
+            trimmed = trimmed[:-1]
+        if chosen_prompt is None:
+            logger.warning("تعذر بناء طلب Kimi ضمن حد الطول المسموح حتى بعنوان واحد")
+            return None
+
     endpoint = "https://kimi-api-hoogai.vercel.app/api"
-    params = {"prompt": prompt, "model": "kimi"}
+    params = {"prompt": chosen_prompt, "model": "kimi"}
 
     try:
         r = requests.get(endpoint, params=params, timeout=30)
         r.raise_for_status()
         try:
             data = r.json()
-            reply = data.get("response") or data.get("answer") or data.get("result") or data.get("message") or str(data)
+            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
         except ValueError:
             reply = r.text
         reply = clean_text(reply)
@@ -467,54 +509,44 @@ def ai_find_fatwa_title(query: str) -> Optional[str]:
         return None
 
     if not reply or "لا يوجد" in reply:
-        logger.info(f"🤖 Kimi: لم يجد فتوى مطابقة (رد: {reply[:100]})")
+        logger.info(f"🤖 Kimi: لا يوجد تطابق فعلي بين المرشحين (رد: {reply[:100]})")
         return None
 
-    logger.info(f"🤖 Kimi أعاد العنوان: {reply}")
-    return reply
-
-def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[str, str]]:
-    """يبحث عن العنوان الذي أعاده الذكاء الاصطناعي داخل الفهرس المحلي بمطابقة تقريبية."""
-    if not _local_index or not ai_title:
-        return None
-
-    t_norm = normalize_arabic(ai_title)
+    # مطابقة العنوان الذي اختاره Kimi مع قائمة المرشحين المُرسَلة تحديدًا (وليس الفهرس كاملًا)
+    reply_norm = normalize_arabic(reply)
     best_item = None
     best_score = 0
-
-    for item in _local_index:
-        item_title = normalize_arabic(item.get("title", ""))
-        if not item_title:
-            continue
-        score = fuzz.token_set_ratio(t_norm, item_title) if HAS_RAPIDFUZZ else (
-            100 if t_norm == item_title else 0
+    for c in chosen_candidates:
+        c_title_norm = normalize_arabic(c.get("title", ""))
+        score = fuzz.token_set_ratio(reply_norm, c_title_norm) if HAS_RAPIDFUZZ else (
+            100 if reply_norm == c_title_norm else 0
         )
         if score > best_score:
             best_score = score
-            best_item = item
+            best_item = c
 
-    if best_item and best_score >= min_score:
-        logger.info(f"✅ تطابق العنوان في الفهرس بنسبة {best_score:.0f}% — {best_item.get('url')}")
+    if best_item and best_score >= 80:
+        logger.info(f"🤖 Kimi اختار: {best_item.get('title')} (تطابق {best_score:.0f}%)")
         return best_item
 
-    logger.info(f"لم يُطابَق عنوان Kimi ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
+    logger.info(f"رد Kimi ({reply[:60]}) لم يُطابَق أي عنوان من المرشحين المُرسَلين")
     return None
 
 def search_local_index(query: str) -> Optional[Dict[str, str]]:
     """
-    يرسل السؤال لـ Kimi ليبحث بنفسه في موقع binbaz.org.sa ويعيد عنوان الفتوى،
-    ثم يُطابَق هذا العنوان مع الفهرس المحلي لجلب الفتوى الكاملة (رابطها/جوابها).
+    المرحلة الأولى: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت).
+    المرحلة الثانية: Kimi يختار الأدق دلاليًا من بين عناوين هذه القائمة.
     """
-    ai_title = ai_find_fatwa_title(query)
-    if not ai_title:
-        logger.info("Kimi لم يُرجع عنوانًا — سيتم البحث عبر الإنترنت")
+    candidates = get_local_candidates(query, min_score=75)
+    if not candidates:
+        logger.info("الفهرس المحلي: لا يوجد أي مرشح قريب — سيتم البحث عبر الإنترنت")
         return None
 
-    matched = match_title_in_index(ai_title)
-    if matched:
-        return matched
+    chosen = ai_pick_fatwa_kimi(query, candidates)
+    if chosen:
+        return chosen
 
-    logger.info("عنوان Kimi لم يُطابَق أي فتوى في الفهرس المحلي — سيتم البحث عبر الإنترنت")
+    logger.info("لم يُحسم تطابق واضح عبر Kimi بين المرشحين المحليين — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
