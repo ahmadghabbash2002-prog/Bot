@@ -532,17 +532,51 @@ def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional
     logger.info(f"رد Kimi ({reply[:60]}) لم يُطابَق أي عنوان من المرشحين المُرسَلين")
     return None
 
+def ai_correct_question(query: str) -> str:
+    """
+    يرسل سؤال المستخدم لـ Kimi ليصحّحه لغويًا فقط (بلا تفسير أو إجابة)،
+    مثلاً "حكم زنا" ← "حكم الزنا". يعيد النص المُصحح، أو النص الأصلي إن فشل الطلب.
+    """
+    prompt = (
+        f"صحّح الجملة التالية لغويًا فقط (الإملاء والنحو، مثل إضافة أداة التعريف الناقصة)، "
+        f"بلا أي تغيير في المعنى وبلا أي إضافة أو شرح، وأرسل الجملة المصححة فقط:\n{query}"
+    )
+    endpoint = "https://kimi-api-hoogai.vercel.app/api"
+    params = {"prompt": prompt, "model": "kimi"}
+
+    try:
+        r = requests.get(endpoint, params=params, timeout=20)
+        r.raise_for_status()
+        try:
+            data = r.json()
+            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
+        except ValueError:
+            reply = r.text
+        reply = clean_text(reply)
+    except Exception as e:
+        logger.warning(f"تصحيح Kimi اللغوي فشل: {e}")
+        return query
+
+    if not reply:
+        return query
+
+    logger.info(f"✏️ تصحيح Kimi: «{query}» ← «{reply}»")
+    return reply
+
 def search_local_index(query: str) -> Optional[Dict[str, str]]:
     """
-    المرحلة الأولى: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت).
-    المرحلة الثانية: Kimi يختار الأدق دلاليًا من بين عناوين هذه القائمة.
+    المرحلة الأولى: تصحيح لغوي للسؤال عبر Kimi.
+    المرحلة الثانية: تصفية نصية لكل الفتاوى القريبة من السؤال المُصحح (بلا عدد ثابت).
+    المرحلة الثالثة: Kimi يختار الأدق دلاليًا من بين عناوين هذه القائمة.
     """
-    candidates = get_local_candidates(query, min_score=75)
+    corrected_query = ai_correct_question(query)
+
+    candidates = get_local_candidates(corrected_query, min_score=75)
     if not candidates:
         logger.info("الفهرس المحلي: لا يوجد أي مرشح قريب — سيتم البحث عبر الإنترنت")
         return None
 
-    chosen = ai_pick_fatwa_kimi(query, candidates)
+    chosen = ai_pick_fatwa_kimi(corrected_query, candidates)
     if chosen:
         return chosen
 
