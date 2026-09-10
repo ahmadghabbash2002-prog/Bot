@@ -36,7 +36,7 @@ asyncio.set_event_loop(loop)
 
 # ========== CONFIG ========== 
 BOT_TOKEN = "8805438377:AAGq8SzkRmbweSGbKqShFQrZriIpW1G5U0I"
-DEEPSEEK_API_KEY = "sk-91330dbbe7c14691b87b4d30c977ead6m"
+DEEPSEEK_API_KEY = ""
 OWNER_ID = 7517892177
 PROTECTED_ADMIN_ID = 8518959681
 BOT_USERNAME = "A_222h2bot"
@@ -440,76 +440,81 @@ def get_local_candidates(query: str, min_score: int = 75) -> List[Dict[str, str]
     return [item for score, item in scored]
 
 
-def ai_pick_fatwa(query: str, candidates: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
+def ai_find_fatwa_title(query: str) -> Optional[str]:
     """
-    يرسل السؤال + قائمة مختصرة من الفتاوى المرشحة (عناوين/أسئلة فقط، بلا الأجوبة الكاملة)
-    إلى DeepSeek، ليختار الفتوى الأدق دلاليًا من بين المرشحين. يعيد الفتوى المختارة أو None
-    إن لم توجد فتوى مطابقة فعلًا بينهم.
+    يرسل سؤال المستخدم لواجهة Kimi (عبر GET) ويطلب منه البحث في موقع binbaz.org.sa
+    وإرجاع عنوان الفتوى المطابقة فقط (بلا أي نص إضافي). يعيد العنوان النصي أو None.
     """
-    if not DEEPSEEK_API_KEY or not candidates:
-        return None
-
-    numbered = "\n".join(
-        f"{i+1}. العنوان: {c.get('title','')} | السؤال: {c.get('question','')[:150]}"
-        for i, c in enumerate(candidates)
-    )
-
     prompt = (
-        "سؤال المستخدم:\n"
-        f"{query}\n\n"
-        "قائمة فتاوى مرشحة (مرقّمة):\n"
-        f"{numbered}\n\n"
-        "أي رقم من القائمة يطابق سؤال المستخدم فعليًا وبدقة (وليس فقط قريبًا في الموضوع)؟\n"
-        "أجب برقم واحد فقط. إن لم يكن أي منها يطابق السؤال فعليًا، أجب بـ 0 فقط. "
-        "لا تكتب أي شرح أو نص إضافي، فقط الرقم."
+        f"ابحث في موقع binbaz.org.sa عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
+        "أرسل لي فقط عنوان الفتوى كما هو مكتوب في الموقع، بلا أي شرح أو نص إضافي. "
+        "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
     )
+    endpoint = "https://kimi-api-hoogai.vercel.app/api"
+    params = {"prompt": prompt, "model": "kimi"}
 
     try:
-        r = requests.post(
-            "https://api.deepseek.com/chat/completions",
-            headers={
-                "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": "deepseek-chat",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0,
-                "max_tokens": 10,
-            },
-            timeout=20,
-        )
+        r = requests.get(endpoint, params=params, timeout=30)
         r.raise_for_status()
-        reply = r.json()["choices"][0]["message"]["content"].strip()
-        m = re.search(r"\d+", reply)
-        if not m:
-            return None
-        idx = int(m.group())
-        if idx == 0 or idx > len(candidates):
-            logger.info(f"🤖 DeepSeek: لا يوجد تطابق فعلي بين المرشحين (رد: {reply})")
-            return None
-        chosen = candidates[idx - 1]
-        logger.info(f"🤖 DeepSeek اختار: {chosen.get('title')}")
-        return chosen
+        try:
+            data = r.json()
+            reply = data.get("response") or data.get("answer") or data.get("result") or data.get("message") or str(data)
+        except ValueError:
+            reply = r.text
+        reply = clean_text(reply)
     except Exception as e:
-        logger.warning(f"DeepSeek فشل: {e}")
+        logger.warning(f"Kimi فشل: {e}")
         return None
+
+    if not reply or "لا يوجد" in reply:
+        logger.info(f"🤖 Kimi: لم يجد فتوى مطابقة (رد: {reply[:100]})")
+        return None
+
+    logger.info(f"🤖 Kimi أعاد العنوان: {reply}")
+    return reply
+
+def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[str, str]]:
+    """يبحث عن العنوان الذي أعاده الذكاء الاصطناعي داخل الفهرس المحلي بمطابقة تقريبية."""
+    if not _local_index or not ai_title:
+        return None
+
+    t_norm = normalize_arabic(ai_title)
+    best_item = None
+    best_score = 0
+
+    for item in _local_index:
+        item_title = normalize_arabic(item.get("title", ""))
+        if not item_title:
+            continue
+        score = fuzz.token_set_ratio(t_norm, item_title) if HAS_RAPIDFUZZ else (
+            100 if t_norm == item_title else 0
+        )
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item and best_score >= min_score:
+        logger.info(f"✅ تطابق العنوان في الفهرس بنسبة {best_score:.0f}% — {best_item.get('url')}")
+        return best_item
+
+    logger.info(f"لم يُطابَق عنوان Kimi ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
+    return None
 
 def search_local_index(query: str) -> Optional[Dict[str, str]]:
     """
-    المرحلة الأولى: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت).
-    المرحلة الثانية: DeepSeek يختار الأدق دلاليًا من بين هذه القائمة.
+    يرسل السؤال لـ Kimi ليبحث بنفسه في موقع binbaz.org.sa ويعيد عنوان الفتوى،
+    ثم يُطابَق هذا العنوان مع الفهرس المحلي لجلب الفتوى الكاملة (رابطها/جوابها).
     """
-    candidates = get_local_candidates(query, min_score=75)
-    if not candidates:
-        logger.info("الفهرس المحلي: لا يوجد أي مرشح قريب — سيتم البحث عبر الإنترنت")
+    ai_title = ai_find_fatwa_title(query)
+    if not ai_title:
+        logger.info("Kimi لم يُرجع عنوانًا — سيتم البحث عبر الإنترنت")
         return None
 
-    chosen = ai_pick_fatwa(query, candidates)
-    if chosen:
-        return chosen
+    matched = match_title_in_index(ai_title)
+    if matched:
+        return matched
 
-    logger.info("لم يُحسم تطابق واضح عبر DeepSeek بين المرشحين المحليين — سيتم البحث عبر الإنترنت")
+    logger.info("عنوان Kimi لم يُطابَق أي فتوى في الفهرس المحلي — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
