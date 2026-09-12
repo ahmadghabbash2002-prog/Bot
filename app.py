@@ -536,21 +536,103 @@ def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional
     logger.info(f"رد Kimi ({reply[:60]}) لم يُطابَق أي عنوان من المرشحين المُرسَلين")
     return None
 
-def search_local_index(query: str) -> Optional[Dict[str, str]]:
+def ai_search_binbaz_title(query: str) -> Optional[str]:
     """
-    المرحلة الأولى: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت).
-    المرحلة الثانية: Kimi يختار الأدق دلاليًا من بين عناوين هذه القائمة.
+    يرسل السؤال لنموذج Kimi ذي قدرة البحث الفعلي (kimi-search) ليبحث عن فتوى
+    الشيخ ابن باز المناسبة ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
+    """
+    prompt = (
+        f"ابحث عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
+        "أرسل لي فقط عنوان الفتوى كما هو مكتوب، بلا أي شرح أو نص إضافي. "
+        "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
+    )
+    endpoint = "https://kimi-api-hoogai.vercel.app/api"
+    params = {"prompt": prompt, "model": "kimi-search"}
+
+    try:
+        r = requests.get(endpoint, params=params, timeout=30)
+        r.raise_for_status()
+        try:
+            data = r.json()
+            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
+        except ValueError:
+            reply = r.text
+        reply = clean_text(reply)
+    except Exception as e:
+        logger.warning(f"Kimi-search فشل: {e}")
+        return None
+
+    if not reply or "لا يوجد" in reply:
+        logger.info(f"🔎 Kimi-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
+        return None
+
+    logger.info(f"🔎 Kimi-search أعاد العنوان: {reply}")
+    return reply
+
+def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[str, str]]:
+    """يبحث عن العنوان الذي أعاده الذكاء الاصطناعي داخل الفهرس المحلي بمطابقة تقريبية."""
+    if not _local_index or not ai_title:
+        return None
+
+    t_norm = normalize_arabic(ai_title)
+    best_item = None
+    best_score = 0
+
+    for item in _local_index:
+        item_title = normalize_arabic(item.get("title", ""))
+        if not item_title:
+            continue
+        score = fuzz.token_set_ratio(t_norm, item_title) if HAS_RAPIDFUZZ else (
+            100 if t_norm == item_title else 0
+        )
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if best_item and best_score >= min_score:
+        logger.info(f"✅ تطابق العنوان في الفهرس بنسبة {best_score:.0f}% — {best_item.get('url')}")
+        return best_item
+
+    logger.info(f"لم يُطابَق عنوان Kimi-search ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
+    return None
+
+def search_local_index_via_candidates(query: str) -> Optional[Dict[str, str]]:
+    """
+    الطريقة الاحتياطية: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت)،
+    ثم Kimi العادي يختار الأدق دلاليًا من بين عناوين هذه القائمة.
     """
     candidates = get_local_candidates(query, min_score=75)
     if not candidates:
-        logger.info("الفهرس المحلي: لا يوجد أي مرشح قريب — سيتم البحث عبر الإنترنت")
+        logger.info("الفهرس المحلي (احتياطي): لا يوجد أي مرشح قريب")
         return None
 
     chosen = ai_pick_fatwa_kimi(query, candidates)
     if chosen:
         return chosen
 
-    logger.info("لم يُحسم تطابق واضح عبر Kimi بين المرشحين المحليين — سيتم البحث عبر الإنترنت")
+    logger.info("لم يُحسم تطابق واضح عبر Kimi (احتياطي) بين المرشحين المحليين")
+    return None
+
+def search_local_index(query: str) -> Optional[Dict[str, str]]:
+    """
+    الطريقة الأساسية: Kimi-search يبحث بنفسه عن الفتوى ويعيد عنوانها،
+    فيُطابَق هذا العنوان مع الفهرس المحلي مباشرة.
+    الطريقة الاحتياطية (عند فشل الأولى): تصفية نصية + اختيار Kimi العادي من قائمة مرشحين.
+    """
+    ai_title = ai_search_binbaz_title(query)
+    if ai_title:
+        matched = match_title_in_index(ai_title)
+        if matched:
+            return matched
+        logger.info("عنوان Kimi-search لم يُطابَق أي فتوى في الفهرس — الانتقال للطريقة الاحتياطية")
+    else:
+        logger.info("Kimi-search لم يُرجع عنوانًا — الانتقال للطريقة الاحتياطية")
+
+    fallback_result = search_local_index_via_candidates(query)
+    if fallback_result:
+        return fallback_result
+
+    logger.info("فشلت الطريقتان المحليتان (Kimi-search والاحتياطية) — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
@@ -781,7 +863,7 @@ async def send_fatwa_flow(chat_id, context: ContextTypes.DEFAULT_TYPE, query: st
         result = None
 
     if not result:
-        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى للسؤال.")
+        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى.")
         return
 
     title = result.get("title") or "السؤال"
@@ -789,7 +871,7 @@ async def send_fatwa_flow(chat_id, context: ContextTypes.DEFAULT_TYPE, query: st
     url = result.get("url") or ""
 
     if len(answer) > MAX_FATWA_LENGTH:
-        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى للسؤال.")
+        await progress_msg.edit_text("هذا لا يبدو سؤالًا شرعيًا. جرّب صياغة أخرى، أو أرسل سؤالك الشرعي وسأبحث لك عن إجابة.")
         return
 
     await progress_msg.delete()
