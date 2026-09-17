@@ -538,19 +538,23 @@ def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional
 
 def ai_search_binbaz_title(query: str) -> Optional[str]:
     """
-    يرسل السؤال لنموذج Kimi ذي قدرة البحث الفعلي (kimi-search) ليبحث عن فتوى
-    الشيخ ابن باز المناسبة ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
+    يرسل السؤال لواجهة GPT (عبر POST) ليبحث عن فتوى الشيخ ابن باز المناسبة
+    ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
     """
     prompt = (
         f"ابحث عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
         "أرسل لي فقط عنوان الفتوى كما هو مكتوب، بلا أي شرح أو نص إضافي. "
         "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
     )
-    endpoint = "https://kimi-api-hoogai.vercel.app/api"
-    params = {"prompt": prompt, "model": "kimi-search"}
+    endpoint = "https://gpt-api-hoogai.vercel.app/api"
+    payload = {
+        "model": "gpt-5",
+        "system prompt": "أنت مساعد بحث دقيق عن فتاوى الشيخ ابن باز، تجيب بعنوان الفتوى فقط بلا أي إضافة.",
+        "prompt": prompt,
+    }
 
     try:
-        r = requests.get(endpoint, params=params, timeout=30)
+        r = requests.post(endpoint, json=payload, timeout=30)
         r.raise_for_status()
         try:
             data = r.json()
@@ -559,14 +563,14 @@ def ai_search_binbaz_title(query: str) -> Optional[str]:
             reply = r.text
         reply = clean_text(reply)
     except Exception as e:
-        logger.warning(f"Kimi-search فشل: {e}")
+        logger.warning(f"GPT-search فشل: {e}")
         return None
 
     if not reply or "لا يوجد" in reply:
-        logger.info(f"🔎 Kimi-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
+        logger.info(f"🔎 GPT-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
         return None
 
-    logger.info(f"🔎 Kimi-search أعاد العنوان: {reply}")
+    logger.info(f"🔎 GPT-search أعاد العنوان: {reply}")
     return reply
 
 def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[str, str]]:
@@ -593,7 +597,7 @@ def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[st
         logger.info(f"✅ تطابق العنوان في الفهرس بنسبة {best_score:.0f}% — {best_item.get('url')}")
         return best_item
 
-    logger.info(f"لم يُطابَق عنوان Kimi-search ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
+    logger.info(f"لم يُطابَق عنوان GPT-search ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
     return None
 
 def search_local_index_via_candidates(query: str) -> Optional[Dict[str, str]]:
@@ -615,7 +619,7 @@ def search_local_index_via_candidates(query: str) -> Optional[Dict[str, str]]:
 
 def search_local_index(query: str) -> Optional[Dict[str, str]]:
     """
-    الطريقة الأساسية: Kimi-search يبحث بنفسه عن الفتوى ويعيد عنوانها،
+    الطريقة الأساسية: GPT-search يبحث بنفسه عن الفتوى ويعيد عنوانها،
     فيُطابَق هذا العنوان مع الفهرس المحلي مباشرة.
     الطريقة الاحتياطية (عند فشل الأولى): تصفية نصية + اختيار Kimi العادي من قائمة مرشحين.
     """
@@ -624,15 +628,15 @@ def search_local_index(query: str) -> Optional[Dict[str, str]]:
         matched = match_title_in_index(ai_title)
         if matched:
             return matched
-        logger.info("عنوان Kimi-search لم يُطابَق أي فتوى في الفهرس — الانتقال للطريقة الاحتياطية")
+        logger.info("عنوان GPT-search لم يُطابَق أي فتوى في الفهرس — الانتقال للطريقة الاحتياطية")
     else:
-        logger.info("Kimi-search لم يُرجع عنوانًا — الانتقال للطريقة الاحتياطية")
+        logger.info("GPT-search لم يُرجع عنوانًا — الانتقال للطريقة الاحتياطية")
 
     fallback_result = search_local_index_via_candidates(query)
     if fallback_result:
         return fallback_result
 
-    logger.info("فشلت الطريقتان المحليتان (Kimi-search والاحتياطية) — سيتم البحث عبر الإنترنت")
+    logger.info("فشلت الطريقتان المحليتان (GPT-search والاحتياطية) — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
