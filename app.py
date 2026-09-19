@@ -573,6 +573,46 @@ def ai_search_binbaz_title(query: str) -> Optional[str]:
     logger.info(f"🔎 GPT-search أعاد العنوان: {reply}")
     return reply
 
+def ai_search_binbaz_title_deepseek(query: str) -> Optional[str]:
+    """
+    الاحتياطي الأول (بين GPT-search والفلتر النصي): يرسل السؤال لواجهة DeepSeek
+    (عبر POST، بتفعيل التفكير والبحث) ليبحث عن فتوى الشيخ ابن باز المناسبة
+    ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
+    """
+    prompt = (
+        f"ابحث عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
+        "أرسل لي فقط عنوان الفتوى كما هو مكتوب، بلا أي شرح أو نص إضافي. "
+        "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
+    )
+    endpoint = "https://deepseek-api-hoogai.vercel.app/api"
+    payload = {
+        "model": "expert",
+        "system_prompt": "أنت مساعد بحث دقيق عن فتاوى الشيخ ابن باز، تجيب بعنوان الفتوى فقط بلا أي إضافة.",
+        "prompt": prompt,
+        "thinking_enabled": True,
+        "search_enabled": True,
+    }
+
+    try:
+        r = requests.post(endpoint, json=payload, timeout=45)
+        r.raise_for_status()
+        try:
+            data = r.json()
+            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
+        except ValueError:
+            reply = r.text
+        reply = clean_text(reply)
+    except Exception as e:
+        logger.warning(f"DeepSeek-search فشل: {e}")
+        return None
+
+    if not reply or "لا يوجد" in reply:
+        logger.info(f"🔎 DeepSeek-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
+        return None
+
+    logger.info(f"🔎 DeepSeek-search أعاد العنوان: {reply}")
+    return reply
+
 def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[str, str]]:
     """يبحث عن العنوان الذي أعاده الذكاء الاصطناعي داخل الفهرس المحلي بمطابقة تقريبية."""
     if not _local_index or not ai_title:
@@ -597,13 +637,13 @@ def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[st
         logger.info(f"✅ تطابق العنوان في الفهرس بنسبة {best_score:.0f}% — {best_item.get('url')}")
         return best_item
 
-    logger.info(f"لم يُطابَق عنوان GPT-search ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
+    logger.info(f"لم يُطابَق العنوان المُرجَع ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
     return None
 
 def search_local_index_via_candidates(query: str) -> Optional[Dict[str, str]]:
     """
-    الطريقة الاحتياطية: تصفية نصية لكل الفتاوى القريبة من السؤال (بلا عدد ثابت)،
-    ثم Kimi العادي يختار الأدق دلاليًا من بين عناوين هذه القائمة.
+    الطريقة الاحتياطية الثانية (الأخيرة محليًا): تصفية نصية لكل الفتاوى القريبة
+    من السؤال (بلا عدد ثابت)، ثم Kimi العادي يختار الأدق دلاليًا من بين عناوين هذه القائمة.
     """
     candidates = get_local_candidates(query, min_score=75)
     if not candidates:
@@ -619,24 +659,34 @@ def search_local_index_via_candidates(query: str) -> Optional[Dict[str, str]]:
 
 def search_local_index(query: str) -> Optional[Dict[str, str]]:
     """
-    الطريقة الأساسية: GPT-search يبحث بنفسه عن الفتوى ويعيد عنوانها،
-    فيُطابَق هذا العنوان مع الفهرس المحلي مباشرة.
-    الطريقة الاحتياطية (عند فشل الأولى): تصفية نصية + اختيار Kimi العادي من قائمة مرشحين.
+    ترتيب المحاولة:
+    1) GPT-search يبحث بنفسه عن الفتوى ويعيد عنوانها.
+    2) DeepSeek-search (احتياطي أول) — نفس الفكرة، مصدر مختلف.
+    3) تصفية نصية + اختيار Kimi العادي من قائمة مرشحين (احتياطي ثانٍ وأخير محليًا).
     """
     ai_title = ai_search_binbaz_title(query)
     if ai_title:
         matched = match_title_in_index(ai_title)
         if matched:
             return matched
-        logger.info("عنوان GPT-search لم يُطابَق أي فتوى في الفهرس — الانتقال للطريقة الاحتياطية")
+        logger.info("عنوان GPT-search لم يُطابَق أي فتوى في الفهرس — الانتقال لـ DeepSeek-search")
     else:
-        logger.info("GPT-search لم يُرجع عنوانًا — الانتقال للطريقة الاحتياطية")
+        logger.info("GPT-search لم يُرجع عنوانًا — الانتقال لـ DeepSeek-search")
+
+    ai_title_ds = ai_search_binbaz_title_deepseek(query)
+    if ai_title_ds:
+        matched_ds = match_title_in_index(ai_title_ds)
+        if matched_ds:
+            return matched_ds
+        logger.info("عنوان DeepSeek-search لم يُطابَق أي فتوى في الفهرس — الانتقال للطريقة الاحتياطية")
+    else:
+        logger.info("DeepSeek-search لم يُرجع عنوانًا — الانتقال للطريقة الاحتياطية")
 
     fallback_result = search_local_index_via_candidates(query)
     if fallback_result:
         return fallback_result
 
-    logger.info("فشلت الطريقتان المحليتان (GPT-search والاحتياطية) — سيتم البحث عبر الإنترنت")
+    logger.info("فشلت الطرق المحلية الثلاث (GPT-search وDeepSeek-search والاحتياطية) — سيتم البحث عبر الإنترنت")
     return None
 
 # ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
@@ -772,7 +822,7 @@ def search_binbaz_online(query: str) -> Optional[str]:
     return search_binbaz_fallback(query)
 
 def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
-    # 1) البحث المحلي أولًا (تصفية نصية + DeepSeek للاختيار الدلالي) — الجواب جاهز غالبًا
+    # 1) البحث المحلي أولًا (GPT-search ← DeepSeek-search ← فلتر+Kimi) — الجواب جاهز غالبًا
     local_hit = search_local_index(query)
     if local_hit:
         if (local_hit.get("answer") or "").strip():
@@ -966,7 +1016,14 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         add_chat(chat.id, chat.type, chat.title, chat.username)
         logger.info(f"تم تسجيل {chat.type}: {chat.title} ({chat.id})")
 
-# ========== أوامر المشرفين (بدون تغيير) ==========
+# ========== أوامر المشرفين ==========
+@admin_only
+async def upload_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("📤 أرسل الآن ملف fatwas_index.json ليتم اعتماده كفهرس الفتاوى.")
+    context.user_data["awaiting_fatwas_json"] = True
+    global _awaiting_upload_signal
+    _awaiting_upload_signal = True
+
 @admin_only
 async def export_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not os.path.exists(FATWAS_INDEX_FILE) or not _local_index:
@@ -1102,6 +1159,7 @@ async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /update_majmou_fatawa - زحف قسم "مجموع الفتاوى" مباشرة من الموقع (أبطأ، لكنه يكمّل الفهرس)
 /fatwas_db_status - عرض حالة الفهرس المحلي الحالي
 /export_fatwas_db - تصدير الفهرس الحالي كملف (لرفعه للمستودع فيصبح دائمًا)
+/upload_fatwas_db - رفع ملف فهرس فتاوى جاهز مباشرة (بدل التحميل التلقائي)
 
 ℹ️ مساعدة
 /admin - هذه القائمة
@@ -1124,6 +1182,25 @@ async def request_update_file(update: Update, context: ContextTypes.DEFAULT_TYPE
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or not is_admin(update.effective_user.id):
         return
+
+    # حالة: رفع ملف فهرس الفتاوى (أولوية، له علامة منفصلة)
+    if context.user_data.get("awaiting_fatwas_json"):
+        doc = update.message.document
+        if not doc or not doc.file_name.endswith(".json"):
+            await update.message.reply_text("الملف غير صحيح. يجب أن يكون ملف JSON.")
+            return
+        try:
+            new_file = await doc.get_file()
+            await new_file.download_to_drive(FATWAS_INDEX_FILE)
+            context.user_data["awaiting_fatwas_json"] = False
+            global _awaiting_upload_signal
+            _awaiting_upload_signal = False
+            load_local_index()
+            await update.message.reply_text(f"✅ تم رفع فهرس الفتاوى بنجاح! عدد الفتاوى: {len(_local_index)}")
+        except Exception as e:
+            await update.message.reply_text(f"فشل في رفع الملف: {e}")
+        return
+
     if not context.user_data.get("awaiting_json"):
         return
 
@@ -1259,6 +1336,10 @@ async def broadcast(update, context):
 # ====================================================================
 # 1. THREADED ASYNC INITIALIZATION ENGINE FOR THE TELEGRAM BOT
 # ====================================================================
+
+# علامة عامة: هل استُلم رفع يدوي لفهرس الفتاوى أثناء فترة الانتظار عند الإقلاع؟
+_awaiting_upload_signal = False
+
 def run_telegram_bot():
     """Initializes and isolates the asynchronous event loop environment for your bot."""
     # Create and force a brand new event loop for this specific background thread
@@ -1280,6 +1361,7 @@ def run_telegram_bot():
     bot_app.add_handler(CommandHandler("update_majmou_fatawa", update_majmou_fatawa))
     bot_app.add_handler(CommandHandler("fatwas_db_status", fatwas_db_status))
     bot_app.add_handler(CommandHandler("export_fatwas_db", export_fatwas_db))
+    bot_app.add_handler(CommandHandler("upload_fatwas_db", upload_fatwas_db))
     bot_app.add_handler(CommandHandler("sendfile", send_file_cmd))
     bot_app.add_handler(CommandHandler("updatefile", request_update_file))
     bot_app.add_handler(CommandHandler("add_users", add_users))
@@ -1306,19 +1388,33 @@ def run_telegram_bot():
         await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
         await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeAllChatAdministrators())
 
-        # إشعار المشرفين إن كان الفهرس المحلي غير موجود/فارغ عند الإقلاع
-        # + إعادة بنائه تلقائيًا في الخلفية بدل انتظار تدخل يدوي في كل مرة
+        # إن لم يكن هناك فهرس فتاوى، ننشئ ملفًا فارغًا وننتظر 10 دقائق:
+        # لو رفع أحد المشرفين ملفًا يدويًا (عبر /upload_fatwas_db) خلال هذه المدة،
+        # نُلغي التحميل التلقائي. وإلا (بعد 10 دقائق بلا رفع)، نحمّله تلقائيًا كالمعتاد.
         if not _local_index:
+            global _awaiting_upload_signal
+            _awaiting_upload_signal = True
             await notify_admins(
                 app_instance.bot,
                 "⚠️ لم يتم العثور على ملف قاعدة بيانات الفتاوى (fatwas_index.json).\n"
-                "على الأرجح لأن القرص مؤقت (يُمسح عند كل إعادة نشر على Render).\n"
-                "جارٍ إعادة بنائه تلقائيًا الآن في الخلفية (قد يأخذ دقائق)...\n\n"
-                "💡 نصيحة دائمة: أرسل /export_fatwas_db لاحقًا وأضف الملف الناتج لمستودعك "
-                "حتى لا يتكرر هذا عند كل نشر."
+                "هل تريد رفع ملف فهرس جاهز؟ أرسل /upload_fatwas_db ثم أرفق الملف خلال 10 دقائق.\n"
+                "إن لم يصل أي ملف خلال هذه المدة، سيتم تحميل الفهرس تلقائيًا من المصادر المعتادة."
             )
 
-            async def _auto_rebuild():
+            async def _wait_then_maybe_auto_rebuild():
+                global _awaiting_upload_signal
+                waited = 0
+                check_interval = 15
+                max_wait = 600  # 10 دقائق
+                while waited < max_wait:
+                    await asyncio.sleep(check_interval)
+                    waited += check_interval
+                    if _local_index or not _awaiting_upload_signal:
+                        logger.info("تم رفع ملف الفتاوى يدويًا خلال فترة الانتظار — إلغاء التحميل التلقائي")
+                        return
+
+                # انتهت الـ 10 دقائق بلا رفع يدوي → التحميل التلقائي كالمعتاد
+                _awaiting_upload_signal = False
                 try:
                     count = await asyncio.to_thread(download_and_build_local_index)
                     await notify_admins(app_instance.bot, f"✅ إعادة البناء التلقائي (الجزء السريع): {count} فتوى.")
@@ -1335,7 +1431,7 @@ def run_telegram_bot():
                 except Exception as e:
                     await notify_admins(app_instance.bot, f"❌ فشل زحف مجموع الفتاوى تلقائيًا: {e}")
 
-            asyncio.create_task(_auto_rebuild())
+            asyncio.create_task(_wait_then_maybe_auto_rebuild())
 
     bot_app.post_init = set_commands
 
