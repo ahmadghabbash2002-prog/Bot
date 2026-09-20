@@ -218,7 +218,8 @@ def extract_fatwa_details(url: str) -> Optional[Dict[str, Optional[str]]]:
 
 # ========== كاش يدوي ==========
 # ========== الفهرس المحلي (المصدر الأساسي — بلا حدود وبلا اعتماد على أي طرف خارجي) ==========
-FATWAS_INDEX_FILE = "fatwas_index.json"
+FATWAS_INDEX_FILE = "fatwas_index.json"  # الاسم الأصلي الموحّد (للتوافق الخلفي فقط)
+FATWAS_INDEX_PARTS = ["fatwas_index_1.json", "fatwas_index_2.json"]  # الملفان المُعتمَدان حاليًا
 _local_index: List[Dict[str, str]] = []
 
 # روابط قاعدة البيانات الجاهزة (تحتوي على السؤال والجواب الكامل لكل فتوى)
@@ -228,31 +229,68 @@ FATWAS_DB_SOURCES = {
     "فتاوى الدروس": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/fatawaa_aldurus.json",
 }
 
-def load_local_index() -> bool:
+def index_files_exist() -> bool:
+    """هل توجد نسخة محفوظة من الفهرس على القرص (سواء الملفان المقسَّمان أو الملف القديم الموحّد)؟"""
+    return all(os.path.exists(p) for p in FATWAS_INDEX_PARTS) or os.path.exists(FATWAS_INDEX_FILE)
+
+def split_and_save_index():
     """
-    يحمّل الفهرس المحلي من القرص. إن لم يكن الملف موجودًا، ينشئ ملفًا فارغًا بدلاً منه
-    (بدل أن يتوقف البوت بخطأ) ويعيد False ليتم إشعار المشرفين لاحقًا.
+    يقسم الفهرس الحالي (في الذاكرة) إلى ملفين متقاربين في الحجم، كل منهما أقل من 25 ميغا
+    (حد رفع الملفات عبر واجهة GitHub في المتصفح)، ويحفظهما بالاسمين fatwas_index_1.json
+    وfatwas_index_2.json.
     """
     global _local_index
+    mid = len(_local_index) // 2
+    part1 = _local_index[:mid]
+    part2 = _local_index[mid:]
+    with open(FATWAS_INDEX_PARTS[0], "w", encoding="utf-8") as f:
+        json.dump(part1, f, ensure_ascii=False, indent=1)
+    with open(FATWAS_INDEX_PARTS[1], "w", encoding="utf-8") as f:
+        json.dump(part2, f, ensure_ascii=False, indent=1)
+    logger.info(f"💾 تم حفظ الفهرس كملفين: {len(part1)} + {len(part2)} فتوى")
+
+def load_local_index() -> bool:
+    """
+    يحمّل الفهرس المحلي من القرص. يدعم شكلين:
+    - الملفان المقسَّمان (fatwas_index_1.json + fatwas_index_2.json) — الوضع المعتمد حاليًا.
+    - الملف القديم الموحّد (fatwas_index.json) للتوافق مع نسخ سابقة — يُحمَّل ثم يُقسَّم تلقائيًا فورًا.
+    إن لم يوجد أي منهما، ينشئ ملفين فارغين بدلاً من التوقف بخطأ، ويعيد False.
+    """
+    global _local_index
+
+    if all(os.path.exists(p) for p in FATWAS_INDEX_PARTS):
+        try:
+            merged = []
+            for p in FATWAS_INDEX_PARTS:
+                with open(p, "r", encoding="utf-8") as f:
+                    merged.extend(json.load(f))
+            _local_index = merged
+            logger.info(f"📂 تم تحميل الفهرس المحلي من الملفين: {len(_local_index)} فتوى")
+            return True
+        except Exception as e:
+            logger.warning(f"فشل تحميل الفهرس المحلي (ملفين): {e}")
+            _local_index = []
+            return False
+
     if os.path.exists(FATWAS_INDEX_FILE):
         try:
             with open(FATWAS_INDEX_FILE, "r", encoding="utf-8") as f:
                 _local_index = json.load(f)
-            logger.info(f"📂 تم تحميل الفهرس المحلي: {len(_local_index)} فتوى")
+            logger.info(f"📂 تم تحميل الفهرس من الملف القديم الموحّد: {len(_local_index)} فتوى — يُقسَّم تلقائيًا الآن")
+            split_and_save_index()
             return True
         except Exception as e:
             logger.warning(f"فشل تحميل الفهرس المحلي: {e}")
             _local_index = []
             return False
-    else:
-        logger.warning("⚠️ ملف fatwas_index.json غير موجود — سيتم إنشاء ملف فارغ والإشعار")
-        _local_index = []
-        try:
-            with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
-                json.dump([], f, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"فشل إنشاء ملف الفهرس الفارغ: {e}")
-        return False
+
+    logger.warning("⚠️ لا يوجد أي فهرس فتاوى — سيتم إنشاء ملفين فارغين")
+    _local_index = []
+    try:
+        split_and_save_index()
+    except Exception as e:
+        logger.error(f"فشل إنشاء ملفات الفهرس الفارغة: {e}")
+    return False
 
 def _dedup_key(item: dict, source_name: str = "") -> str:
     """
@@ -305,10 +343,8 @@ def download_and_build_local_index() -> int:
             added += 1
         logger.info(f"✅ {name}: {added} فتوى جديدة (من أصل {len(items)} في الملف المصدر)")
 
-    with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
-        json.dump(merged, f, ensure_ascii=False, indent=1)
-
     _local_index = merged
+    split_and_save_index()
     logger.info(f"🎉 تم بناء الفهرس المحلي بالكامل: {len(merged)} فتوى")
     return len(merged)
 
@@ -380,8 +416,7 @@ def crawl_majmou_fatawa(progress_cb=None) -> int:
             progress_cb(page, max_page, added_total)
         time.sleep(0.5)
 
-    with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
-        json.dump(_local_index, f, ensure_ascii=False, indent=1)
+    split_and_save_index()
 
     logger.info(f"🎉 تم زحف مجموع الفتاوى: {added_total} فتوى جديدة")
     return added_total
@@ -1019,37 +1054,39 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ========== أوامر المشرفين ==========
 @admin_only
 async def upload_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("📤 أرسل الآن ملف fatwas_index.json ليتم اعتماده كفهرس الفتاوى.")
+    await update.message.reply_text(
+        "📤 أرسل الآن ملف فهرس الفتاوى الكامل (بالاسم الأصلي fatwas_index.json).\n"
+        "سيقوم البوت تلقائيًا بتقسيمه لملفين (كل منهما أقل من 25 ميغا) وحفظهما."
+    )
     context.user_data["awaiting_fatwas_json"] = True
     global _awaiting_upload_signal
     _awaiting_upload_signal = True
 
 @admin_only
 async def export_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not os.path.exists(FATWAS_INDEX_FILE) or not _local_index:
+    if not _local_index:
         await update.message.reply_text("⚠️ لا يوجد فهرس محلي حاليًا لتصديره.")
         return
-    await update.message.reply_text(f"⏳ جارٍ إرسال الملف ({len(_local_index)} فتوى)...")
+    split_and_save_index()  # ضمان أن الملفين على القرص مطابقان لما في الذاكرة حاليًا
+    await update.message.reply_text(f"⏳ جارٍ إرسال ملفي الفهرس ({len(_local_index)} فتوى إجمالًا)...")
     try:
-        with open(FATWAS_INDEX_FILE, "rb") as f:
-            await update.message.reply_document(
-                document=f,
-                filename="fatwas_index.json",
-                caption=(
-                    "هذا ملف الفهرس الحالي. لجعله دائمًا (لا يُفقد عند إعادة النشر):\n"
-                    "١) نزّل هذا الملف\n"
-                    "٢) ضعه في نفس مجلد bot.py داخل مستودعك على GitHub\n"
-                    "٣) ادفعه (commit + push) وأعد النشر\n"
-                    "بعدها سيكون الفهرس موجودًا تلقائيًا مع كل نشر جديد، بلا حاجة لإعادة السحب."
-                )
-            )
+        for part_path in FATWAS_INDEX_PARTS:
+            with open(part_path, "rb") as f:
+                await update.message.reply_document(document=f, filename=os.path.basename(part_path))
+        await update.message.reply_text(
+            "هذان ملفا الفهرس الحالي (كل منهما أقل من 25 ميغا). لجعلهما دائمين (لا يُفقدان عند إعادة النشر):\n"
+            "١) نزّل الملفين\n"
+            "٢) ضعهما في نفس مجلد bot.py داخل مستودعك على GitHub (يمكن رفع كل منهما عبر واجهة المتصفح بما أن كلًا منهما أقل من 25 ميغا)\n"
+            "٣) ادفعهما (commit + push) وأعد النشر\n"
+            "بعدها سيكون الفهرس موجودًا تلقائيًا مع كل نشر جديد، بلا حاجة لإعادة السحب."
+        )
     except Exception as e:
-        await update.message.reply_text(f"❌ فشل إرسال الملف: {e}")
+        await update.message.reply_text(f"❌ فشل إرسال الملفين: {e}")
 
 @admin_only
 async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
-    if not os.path.exists(FATWAS_INDEX_FILE):
+    # تأكيد وجود ملفات الفهرس قبل البدء (ينشئ ملفين فارغين إن لم يكونا موجودين)
+    if not index_files_exist():
         load_local_index()
 
     starter_id = update.effective_user.id
@@ -1074,8 +1111,8 @@ async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def update_majmou_fatawa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
-    if not os.path.exists(FATWAS_INDEX_FILE):
+    # تأكيد وجود ملفات الفهرس قبل البدء (ينشئ ملفين فارغين إن لم يكونا موجودين)
+    if not index_files_exist():
         load_local_index()
 
     starter_id = update.effective_user.id
@@ -1190,13 +1227,24 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("الملف غير صحيح. يجب أن يكون ملف JSON.")
             return
         try:
+            temp_path = "uploaded_fatwas_temp.json"
             new_file = await doc.get_file()
-            await new_file.download_to_drive(FATWAS_INDEX_FILE)
+            await new_file.download_to_drive(temp_path)
+            with open(temp_path, "r", encoding="utf-8") as f:
+                uploaded_data = json.load(f)
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+            global _local_index, _awaiting_upload_signal
+            _local_index = uploaded_data
+            split_and_save_index()  # يقسم الملف المرفوع بالاسم الأصلي تلقائيًا لملفين
             context.user_data["awaiting_fatwas_json"] = False
-            global _awaiting_upload_signal
             _awaiting_upload_signal = False
-            load_local_index()
-            await update.message.reply_text(f"✅ تم رفع فهرس الفتاوى بنجاح! عدد الفتاوى: {len(_local_index)}")
+            await update.message.reply_text(
+                f"✅ تم رفع فهرس الفتاوى وتقسيمه تلقائيًا لملفين. عدد الفتاوى: {len(_local_index)}"
+            )
         except Exception as e:
             await update.message.reply_text(f"فشل في رفع الملف: {e}")
         return
