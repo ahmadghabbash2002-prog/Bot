@@ -1,1530 +1,1650 @@
-import os
-import re
-import json
-import asyncio
-import logging
-import time
-import threading
-from typing import Optional, Dict, List
-from urllib.parse import quote, unquote, urlparse, parse_qs
-from functools import lru_cache
+import os, json, asyncio, logging, uuid, shutil
+from datetime import datetime, timezone, timedelta
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes, ChatMemberHandler, CallbackQueryHandler
 
-import requests
-from bs4 import BeautifulSoup
-try:
-    from rapidfuzz import fuzz
-    HAS_RAPIDFUZZ = True
-except ImportError:
-    HAS_RAPIDFUZZ = False
-from flask import Flask  # Added Flask dependency
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeDefault, BotCommandScopeAllChatAdministrators
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
-    ChatMemberHandler,
-)
+last_sent_times = {}
+pre_deleted_keys = set()
 
-
-# ========== إصلاح حلقة الحدث (ضروري لبايثون 3.14) ==========
-loop = asyncio.new_event_loop()
-asyncio.set_event_loop(loop)
-# ============================================================
-
-
-# ========== CONFIG ========== 
-BOT_TOKEN = "8805438377:AAGq8SzkRmbweSGbKqShFQrZriIpW1G5U0I"
-DEEPSEEK_API_KEY = ""
-OWNER_ID = 7517892177
-PROTECTED_ADMIN_ID = 8518959681
-BOT_USERNAME = "A_222h2bot"
-
-DATA_FILE = "usyyebeisozndndhdid9e.json"
-BINBAZ_BASE = "https://binbaz.org.sa"
-
-# رابط سيرفر SearXNG الخاص بك (بدون / في النهاية) — احتياطي
-# مثال: https://your-searxng.onrender.com
-SEARXNG_URL = os.environ.get("SEARXNG_URL", "").rstrip("/")
-
-# مفتاح Brave Search API — المصدر الأساسي للبحث
-BRAVE_API_KEY = os.environ.get("BRAVE_API_KEY", "")
-
-MAX_FATWA_LENGTH = 35000
-
+# ========== تسجيل الأخطاء ==========
+from logging.handlers import RotatingFileHandler
+error_log_file = "bot_errors_a7k3m9x2.log"   # اسم ثابت: السجل يبقى بعد إعادة التشغيل
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    handlers=[RotatingFileHandler(error_log_file, maxBytes=1_000_000, backupCount=2, encoding="utf-8")],
+    level=logging.ERROR,
+    format="%(asctime)s - %(levelname)s - %(message)s"
 )
-logger = logging.getLogger(__name__)
+dlog = logging.getLogger("autodel")   # سجل الحذف التلقائي (INFO للقنوات فقط لتجنب الضخامة)
+dlog.setLevel(logging.INFO)
 
-START_MESSAGE = "أهلاً بك في بوت فتاوى الشيخ ابن باز. أرسل سؤالك الشرعي وسأبحث لك عنه في الموقع الرسمي."
+BOT_TOKEN = "8882589526:AAEro1KATl4qlInPLb7BN07Yc87N8B2pCxA"
+BOT_USERNAME = "a_222hBOT"
+OWNER_USERNAME = "Malakk211"
+OTHER_ADMIN_USERNAME = "a_222hi"
+OWNER_ID = 7517892177
+OTHER_ADMIN_ID = 8518959681
+SOURCE_GROUP_ID = -1003782127974
 
-# ========== جلسة HTTP ==========
-session = requests.Session()
-session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Accept-Language": "ar,en;q=0.9",
-})
+# ========== أسماء ملفات خارجية عشوائية ==========
+CHANNELS_FILE = "data_x7k2m9p4q1w5v8c3r6t9y2u5i8o1a4.txt"
+SCHEDULE_FILE = "msg_a8s5d2f1g4h7j0k3l6m9n2p5q8r1t4.json"
+SCHEDULE_TIMES_FILE = "times_z1x2c3v4b5n6m7a8s9d0f1g2h3j4.json"
+ADMINS_FILE = "adm_d4e5r6t7y8u9i0o1p2q3w4e5r6t7.json"
+TASKS_FILE = "task_q1w2e3r4t5y6u7i8o9p0a1s2d3f4.json"
+USERS_FILE = "usr_h7j8k9l0m1n2b3v4c5x6z7a8s9d0.json"
+CHANNEL_LINKS_FILE = "links_p0o9i8u7y6t5r4e3w2q1a2s3d4.json"
+START_MSG_FILE = "start_f1g2h3j4k5l6m7n8b9v0c1x2z3.json"
+CHANNEL_ADDERS_FILE = "adder_k1p2q3r4s5t6u7v8w9x0y1z2a3.json"
+CHANNEL_SETTINGS_FILE = "chset_b1c2d3e4f5g6h7i8j9k0l1m2n3.json"
+GLOBAL_FEATURES_FILE = "glbf_a1b2c3d4e5f6g7h8i9j0k1l2.json"
+LAST_MESSAGES_FILE = "lastm_x1y2z3a4b5c6d7e8f9g0h1i2j3k4.json"
 
-# ========== DATA HANDLING ==========
-def default_channels() -> List[List[str]]:
-    return [
-    ["قناتنا لنشر الفوائد 🌱", "https://t.me/a_222h3"],
-    ["قناتنا لنشر الكتب الإسلامية 📚", "https://t.me/Islamic_bookssss"],
-    ["قناتنا لنشر شروحات الكتب 📚", "https://t.me/a_222v"],
-]
+def ensure_file(filename, default=""):
+    if not os.path.exists(filename):
+        with open(filename, "w", encoding="utf-8") as f:
+            if isinstance(default, (dict, list)):
+                json.dump(default, f, ensure_ascii=False)
+            else:
+                f.write(str(default))
 
-def load_data() -> dict:
-    if not os.path.exists(DATA_FILE):
-        data = {
-            "users": [],
-            "admins": [OWNER_ID, PROTECTED_ADMIN_ID],
-            "banned": [],
-            "start_message": START_MESSAGE,
-            "channels": default_channels(),
-            "chats": [],
-        }
-        save_data(data)
-        return data
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
+def load_channels():
+    global channels
+    ensure_file(CHANNELS_FILE)
+    channels.clear()
+    with open(CHANNELS_FILE) as f:
+        for line in f:
+            line = line.strip()
+            if line: channels.add(line)
+
+def save_channels():
+    with open(CHANNELS_FILE, "w") as f:
+        for ch in channels: f.write(ch + "\n")
+
+def load_scheduled_msg():
+    global scheduled_msg
+    default = {"type": "text", "text": "", "photo": None, "caption": "", "days": [0,1,2,3,4,5,6]}
+    ensure_file(SCHEDULE_FILE, default)
+    with open(SCHEDULE_FILE) as f:
         data = json.load(f)
-    data.setdefault("users", [])
-    data.setdefault("admins", [OWNER_ID, PROTECTED_ADMIN_ID])
-    data.setdefault("banned", [])
-    data.setdefault("start_message", START_MESSAGE)
-    data.setdefault("channels", default_channels())
-    data.setdefault("chats", [])
-    return data
+        if "type" not in data:
+            data["type"] = "photo" if data.get("photo") else "text"
+            if data["type"] == "text": data["text"] = data.get("caption", "")
+        if "days" not in data: data["days"] = [0,1,2,3,4,5,6]
+        scheduled_msg = data
 
-def save_data(data: dict):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+def save_scheduled_msg():
+    with open(SCHEDULE_FILE, "w") as f: json.dump(scheduled_msg, f, ensure_ascii=False)
 
-def add_user(user_id: int):
-    data = load_data()
-    uid = int(user_id)
-    if uid not in data["users"]:
-        data["users"].append(uid)
-        save_data(data)
+def load_schedule_times():
+    global schedule_times
+    defaults = {"single_time": None, "morning": "05:00", "evening": "17:00"}
+    ensure_file(SCHEDULE_TIMES_FILE, defaults)
+    with open(SCHEDULE_TIMES_FILE) as f:
+        data = json.load(f)
+        for key in defaults:
+            if key not in data: data[key] = defaults[key]
+        schedule_times = data
 
-def add_chat(chat_id: int, chat_type: str, title: Optional[str] = None, username: Optional[str] = None):
-    data = load_data()
-    chats = data["chats"]
-    item = {"chat_id": int(chat_id), "type": chat_type, "title": title, "username": username}
-    for c in chats:
-        if int(c.get("chat_id")) == int(chat_id):
-            c.update(item)
-            data["chats"] = chats
-            save_data(data)
-            return
-    chats.append(item)
-    data["chats"] = chats
-    save_data(data)
+def save_schedule_times():
+    with open(SCHEDULE_TIMES_FILE, "w") as f: json.dump(schedule_times, f, ensure_ascii=False)
 
-def is_admin(user_id: int) -> bool:
-    data = load_data()
-    admins = set(map(int, data.get("admins", [])))
-    admins.add(OWNER_ID)
-    admins.add(PROTECTED_ADMIN_ID)
-    return int(user_id) in admins
+def load_admins():
+    global extra_admins
+    ensure_file(ADMINS_FILE, [])
+    with open(ADMINS_FILE) as f:
+        try:
+            data = json.load(f)
+            if isinstance(data, list): extra_admins = set(data)
+        except: extra_admins = set()
 
-def is_banned(user_id: int) -> bool:
-    data = load_data()
-    return int(user_id) in set(map(int, data.get("banned", [])))
+def save_admins():
+    with open(ADMINS_FILE, "w") as f: json.dump(list(extra_admins), f, ensure_ascii=False)
 
-# ========== HELPERS ==========
-def start_keyboard():
-    data = load_data()
-    channels = data.get("channels", default_channels())
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(text=name, url=url)] for name, url in channels
-    ])
+def load_tasks():
+    global tasks
+    ensure_file(TASKS_FILE, [])
+    with open(TASKS_FILE) as f:
+        try:
+            tasks = json.load(f)
+            for t in tasks:
+                if "type" not in t: t["type"] = "photo" if t.get("photo") else "text"
+                if "days" not in t: t["days"] = [0,1,2,3,4,5,6]
+                if "id" not in t: t["id"] = uuid.uuid4().hex[:8]
+        except: tasks = []
 
-def fetch_page(url: str, timeout=30, params: Optional[dict] = None) -> str:
-    try:
-        r = session.get(url, timeout=timeout, params=params)
-        r.raise_for_status()
-        return r.text
-    except Exception as e:
-        logger.warning(f"Failed to fetch {url}: {e}")
-        raise
+def save_tasks():
+    with open(TASKS_FILE, "w") as f: json.dump(tasks, f, ensure_ascii=False)
 
-def clean_text(text: Optional[str]) -> str:
-    if not text:
-        return ""
-    return re.sub(r"\s+", " ", text).strip()
+def load_users():
+    global bot_users
+    ensure_file(USERS_FILE, [])
+    with open(USERS_FILE) as f:
+        try:
+            data = json.load(f)
+            if isinstance(data, list): bot_users = set(data)
+        except: bot_users = set()
 
-# ========== دالة تنظيف النص من العبارات غير المرغوبة ==========
-def clean_fatwa_text(text: str) -> str:
-    """إزالة عبارات غير مرغوب فيها من نص الفتوى"""
-    text = re.sub(r"(play\s*max\s*volume\s*)?تحميل\s*المادة", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s{2,}", " ", text).strip()
-    return text
+def save_users():
+    with open(USERS_FILE, "w") as f: json.dump(list(bot_users), f, ensure_ascii=False)
 
-# ========== استخراج الفتوى ==========
-def extract_fatwa_details(url: str) -> Optional[Dict[str, Optional[str]]]:
-    html = fetch_page(url)
-    soup = BeautifulSoup(html, "html.parser")
+def load_channel_links():
+    global channel_links
+    default = [
+        {"name": "قناتنا لنشر الفوائد 🌱", "url": "https://t.me/a_222h3"},
+        {"name": "قناتنا لنشر الكتب الإسلامية 📚", "url": "https://t.me/Islamic_bookssss"},
+        {"name": "قناتنا لنشر شروحات الكتب 📚", "url": "https://t.me/a_222v"}
+    ]
+    ensure_file(CHANNEL_LINKS_FILE, default)
+    with open(CHANNEL_LINKS_FILE) as f:
+        try:
+            data = json.load(f)
+            if isinstance(data, list): channel_links = data
+        except: channel_links = default
 
-    title = None
-    for tag in ("h1", "h2", "h3"):
-        el = soup.find(tag)
-        if el:
-            title = clean_text(el.get_text(" ", strip=True))
-            if title:
-                break
-    if not title:
-        title = clean_text(soup.title.string) if soup.title else None
+def save_channel_links():
+    with open(CHANNEL_LINKS_FILE, "w") as f: json.dump(channel_links, f, ensure_ascii=False)
 
-    main = soup.find("article") or soup.find("div", class_=re.compile(r"content|post|fatwa|entry"))
-    if not main:
-        main = soup
+def load_start_text():
+    global custom_start_text
+    ensure_file(START_MSG_FILE, DEFAULT_START_TEXT)
+    with open(START_MSG_FILE, encoding="utf-8") as f:
+        custom_start_text = f.read().strip()
+    if not custom_start_text: custom_start_text = DEFAULT_START_TEXT
 
-    paragraphs = []
-    for p in main.find_all(["p", "div"]):
-        txt = clean_text(p.get_text(" ", strip=True))
-        if txt and len(txt) > 25:
-            paragraphs.append(txt)
+def save_start_text(text):
+    global custom_start_text
+    custom_start_text = text
+    with open(START_MSG_FILE, "w", encoding="utf-8") as f: f.write(text)
 
-    if not paragraphs:
-        for p in soup.find_all(["p", "div"]):
-            txt = clean_text(p.get_text(" ", strip=True))
-            if txt and len(txt) > 25:
-                paragraphs.append(txt)
+def load_channel_adders():
+    global channel_adders
+    ensure_file(CHANNEL_ADDERS_FILE, {})
+    with open(CHANNEL_ADDERS_FILE) as f:
+        try: channel_adders = json.load(f)
+        except: channel_adders = {}
 
-    full_text = "\n".join(paragraphs)
+def save_channel_adders():
+    with open(CHANNEL_ADDERS_FILE, "w") as f: json.dump(channel_adders, f, ensure_ascii=False)
 
-    start_match = re.search(r"(?:السؤال|سؤال|بسم الله)", full_text)
-    if start_match:
-        full_text = full_text[start_match.start():]
+def load_channel_settings():
+    global channel_settings
+    ensure_file(CHANNEL_SETTINGS_FILE, {})
+    with open(CHANNEL_SETTINGS_FILE) as f:
+        try: channel_settings = json.load(f)
+        except: channel_settings = {}
 
-    stop_marker = re.search(r"الإبلاغ عن خطأ", full_text)
-    if stop_marker:
-        full_text = full_text[:stop_marker.start()].strip()
+def save_channel_settings():
+    with open(CHANNEL_SETTINGS_FILE, "w") as f: json.dump(channel_settings, f, ensure_ascii=False)
 
-    full_text = re.sub(r"(السؤال|سؤال)\s*:?\s*", r"\1:\n", full_text, count=1)
-    full_text = re.sub(r"(الجواب|جواب)\s*:?\s*", r"\n\1:\n", full_text, count=1)
-
-    full_text = clean_fatwa_text(full_text)
-
-    return {
-        "title": title,
-        "answer": full_text,
-        "audio": None,
-        "url": url,
+def load_global_features():
+    global global_features
+    default = {
+        "sleep_enabled": True, "friday_enabled": True, "tasbih_enabled": True,
+        "sleep_msg": {"type": "text", "text": "🛌 أذكار النوم: ..."},
+        "friday_msg": {"type": "text", "text": "🌿 سنن الجمعة: ...", "time": "15:00"},
+        "tasbih_msg": {"type": "text", "text": " أذكار وادعية: ...", "time": "08:00"},
     }
+    ensure_file(GLOBAL_FEATURES_FILE, default)
+    with open(GLOBAL_FEATURES_FILE) as f:
+        try: global_features = json.load(f)
+        except: pass
 
-# ========== كاش يدوي ==========
-# ========== الفهرس المحلي (المصدر الأساسي — بلا حدود وبلا اعتماد على أي طرف خارجي) ==========
-FATWAS_INDEX_FILE = "fatwas_index.json"  # الاسم الأصلي الموحّد (للتوافق الخلفي فقط)
-FATWAS_INDEX_PARTS = ["fatwas_index_1.json", "fatwas_index_2.json"]  # الملفان المُعتمَدان حاليًا
-_local_index: List[Dict[str, str]] = []
+def save_global_features():
+    with open(GLOBAL_FEATURES_FILE, "w") as f: json.dump(global_features, f, ensure_ascii=False)
 
-# روابط قاعدة البيانات الجاهزة (تحتوي على السؤال والجواب الكامل لكل فتوى)
-FATWAS_DB_SOURCES = {
-    "نور على الدرب": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/nur_ealaa_aldarb.json",
-    "فتاوى الجامع الكبير": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/fatawaa_aljamie_alkabir.json",
-    "فتاوى الدروس": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/fatawaa_aldurus.json",
-}
+def load_last_messages():
+    global last_messages
+    ensure_file(LAST_MESSAGES_FILE, {})
+    with open(LAST_MESSAGES_FILE) as f:
+        try: last_messages = json.load(f)
+        except: last_messages = {}
 
-def index_files_exist() -> bool:
-    """هل توجد نسخة محفوظة من الفهرس على القرص (سواء الملفان المقسَّمان أو الملف القديم الموحّد)؟"""
-    return all(os.path.exists(p) for p in FATWAS_INDEX_PARTS) or os.path.exists(FATWAS_INDEX_FILE)
+def save_last_messages():
+    with open(LAST_MESSAGES_FILE, "w") as f: json.dump(last_messages, f, ensure_ascii=False)
 
-def split_and_save_index():
-    """
-    يقسم الفهرس الحالي (في الذاكرة) إلى ملفين متقاربين في الحجم، كل منهما أقل من 25 ميغا
-    (حد رفع الملفات عبر واجهة GitHub في المتصفح)، ويحفظهما بالاسمين fatwas_index_1.json
-    وfatwas_index_2.json.
-    """
-    global _local_index
-    mid = len(_local_index) // 2
-    part1 = _local_index[:mid]
-    part2 = _local_index[mid:]
-    with open(FATWAS_INDEX_PARTS[0], "w", encoding="utf-8") as f:
-        json.dump(part1, f, ensure_ascii=False, indent=1)
-    with open(FATWAS_INDEX_PARTS[1], "w", encoding="utf-8") as f:
-        json.dump(part2, f, ensure_ascii=False, indent=1)
-    logger.info(f"💾 تم حفظ الفهرس كملفين: {len(part1)} + {len(part2)} فتوى")
+channels = set()
+scheduled_msg = {}
+schedule_times = {}
+tasks = []
+base_admins = {OWNER_ID, OTHER_ADMIN_ID}
+extra_admins = set()
+bot_users = set()
+channel_links = []
+custom_start_text = ""
+channel_adders = {}
+channel_settings = {}
+global_features = {}
+last_messages = {}
 
-def load_local_index() -> bool:
-    """
-    يحمّل الفهرس المحلي من القرص. يدعم شكلين:
-    - الملفان المقسَّمان (fatwas_index_1.json + fatwas_index_2.json) — الوضع المعتمد حاليًا.
-    - الملف القديم الموحّد (fatwas_index.json) للتوافق مع نسخ سابقة — يُحمَّل ثم يُقسَّم تلقائيًا فورًا.
-    إن لم يوجد أي منهما، ينشئ ملفين فارغين بدلاً من التوقف بخطأ، ويعيد False.
-    """
-    global _local_index
+DEFAULT_START_TEXT = (
+    "👋 الســلام علــيكـم و رحــمة اللّٰه و بـركاتـــه\n\n"
+    "هذا البوت لنشر الأذكار في قناتك أو مجموعتك\n\n"
+    "📌 لإضافة قناتك او مجموعتك <a href='http://telegram.me/a_222hBOT?startgroup&startchannel&admin'>أضغط هنا</a>\n"
+)
 
-    if all(os.path.exists(p) for p in FATWAS_INDEX_PARTS):
-        try:
-            merged = []
-            for p in FATWAS_INDEX_PARTS:
-                with open(p, "r", encoding="utf-8") as f:
-                    merged.extend(json.load(f))
-            _local_index = merged
-            logger.info(f"📂 تم تحميل الفهرس المحلي من الملفين: {len(_local_index)} فتوى")
-            return True
-        except Exception as e:
-            logger.warning(f"فشل تحميل الفهرس المحلي (ملفين): {e}")
-            _local_index = []
-            return False
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [KeyboardButton("أذكار الصباح والمساء")],
+        [KeyboardButton("أذكار النوم"), KeyboardButton("سنن الجمعة"), KeyboardButton("أذكار وادعية")],
+        [KeyboardButton("حذف الرسائل السابقة")],
+        [KeyboardButton("إضافة قناة أو مجموعة")],
+    ],
+    resize_keyboard=True
+)
 
-    if os.path.exists(FATWAS_INDEX_FILE):
-        try:
-            with open(FATWAS_INDEX_FILE, "r", encoding="utf-8") as f:
-                _local_index = json.load(f)
-            logger.info(f"📂 تم تحميل الفهرس من الملف القديم الموحّد: {len(_local_index)} فتوى — يُقسَّم تلقائيًا الآن")
-            split_and_save_index()
-            return True
-        except Exception as e:
-            logger.warning(f"فشل تحميل الفهرس المحلي: {e}")
-            _local_index = []
-            return False
+awaiting_new_msg = False
+waiting_for_task = False
+waiting_for_edit = False
+edit_task_index = None
+waiting_for_user_msg = False
+waiting_for_start_text = False
+collecting_backup = False
+backup_files_received = {}
 
-    logger.warning("⚠️ لا يوجد أي فهرس فتاوى — سيتم إنشاء ملفين فارغين")
-    _local_index = []
+app = None
+
+DAY_NAMES = {0: "الإثنين", 1: "الثلاثاء", 2: "الأربعاء", 3: "الخميس", 4: "الجمعة", 5: "السبت", 6: "الأحد"}
+
+# ========== دوال الحذف والتتبع ==========
+def _is_channel_chat(chat_id):
+    try: return int(chat_id) < 0
+    except: return False
+
+def _is_already_gone(e):
+    m = str(e).lower()
+    return "message to delete not found" in m or "message_id_invalid" in m
+
+async def delete_previous_message(category, chat_id):
     try:
-        split_and_save_index()
+        cat_data = last_messages.get(category, {})
+        entries = cat_data.get(str(chat_id))
+        if not entries:
+            if _is_channel_chat(chat_id):
+                dlog.info(f"[{category}] {chat_id}: لا توجد رسالة سابقة مسجلة للحذف")
+            return
+        if isinstance(entries, dict):
+            entries = [entries]
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        remaining = []
+        for entry in entries:
+            if isinstance(entry, dict):
+                old_id = entry.get("message_id")
+                ts = entry.get("timestamp", 0)
+            else:
+                old_id = entry
+                ts = 0
+            if not old_id:
+                continue
+            try:
+                await app.bot.delete_message(chat_id=int(chat_id), message_id=int(old_id))
+                if _is_channel_chat(chat_id):
+                    dlog.info(f"[{category}] {chat_id}: تم حذف الرسالة {old_id}")
+            except Exception as e:
+                if _is_already_gone(e):
+                    dlog.info(f"[{category}] {chat_id}: الرسالة {old_id} محذوفة مسبقاً")
+                    continue
+                logging.error(f"فشل حذف [{category}] في {chat_id} (msg {old_id}): {e}")
+                too_old = bool(ts) and (now_ts - ts) > 47 * 3600
+                if not too_old:
+                    remaining.append(entry)   # نعيد المحاولة لاحقاً
+        if remaining:
+            cat_data[str(chat_id)] = remaining
+        else:
+            cat_data.pop(str(chat_id), None)
+        save_last_messages()
     except Exception as e:
-        logger.error(f"فشل إنشاء ملفات الفهرس الفارغة: {e}")
+        logging.error(f"خطأ في delete_previous_message: {e}")
+
+async def track_last_message(category, chat_id, message_id):
+    try:
+        cat_data = last_messages.setdefault(category, {})
+        entries = cat_data.get(str(chat_id))
+        if isinstance(entries, dict):
+            entries = [entries]
+        elif not isinstance(entries, list):
+            entries = []
+        entries.append({
+            "message_id": int(message_id),
+            "timestamp": int(datetime.now(timezone.utc).timestamp())
+        })
+        cat_data[str(chat_id)] = entries[-10:]
+        save_last_messages()
+        if _is_channel_chat(chat_id):
+            dlog.info(f"[{category}] {chat_id}: تم تسجيل الرسالة {message_id}")
+    except Exception as e:
+        logging.error(f"خطأ في track_last_message: {e}")
+
+async def auto_delete_enabled(chat_id):
+    try:
+        s = channel_settings.get(str(chat_id), {})
+        return s.get("auto_delete", True)
+    except:
+        return True
+
+async def batch_delete_items(items, delete_one):
+    batch_size = 25
+    for i in range(0, len(items), batch_size):
+        chunk = items[i:i+batch_size]
+        await asyncio.gather(*(delete_one(it) for it in chunk), return_exceptions=True)
+        if i + batch_size < len(items):
+            await asyncio.sleep(1)
+
+async def pre_delete_category(category, skip_friday=True):
+    if category == "friday" and skip_friday:
+        return
+    cat_data = last_messages.get(category, {})
+    if not cat_data:
+        return
+    items = list(cat_data.keys())
+    async def _del(chat_id):
+        if await auto_delete_enabled(chat_id):
+            await delete_previous_message(category, chat_id)
+    await batch_delete_items(items, _del)
+    save_last_messages()
+
+# ---------- جميع الدوال ----------
+async def is_authorized(update: Update):
+    user = update.effective_user
+    if user is None: return False
+    if user.id in base_admins or user.id in extra_admins: return True
+    if user.username == OWNER_USERNAME or user.username == OTHER_ADMIN_USERNAME: return True
     return False
 
-def _dedup_key(item: dict, source_name: str = "") -> str:
-    """
-    مفتاح فريد لمنع تكرار الفتاوى في الفهرس. يعتمد على الرابط أولًا،
-    وإن كان فارغًا (كما يحدث أحيانًا في بيانات المصدر) يعتمد على مُعرّف
-    الفتوى + المصدر بدل الرابط، لتفادي دمج فتاوى مختلفة عن طريق الخطأ.
-    """
-    link = (item.get("link") or item.get("url") or "").strip()
-    if link:
-        return link
-    fid = item.get("id")
-    if fid is not None:
-        return f"id:{source_name}:{fid}"
-    # كحل أخير: العنوان + بداية السؤال (نادر الحدوث)
-    return f"title:{item.get('title', '')}:{(item.get('question') or '')[:50]}"
-
-def download_and_build_local_index() -> int:
-    """
-    يحمّل ملفات قاعدة البيانات الجاهزة من GitHub، يدمجها بصيغة موحدة،
-    يحفظها في fatwas_index.json، ويعيد تحميلها في الذاكرة فورًا.
-    يعيد عدد الفتاوى الكلي بعد الدمج.
-    """
-    global _local_index
-    merged = list(_local_index)  # الحفاظ على أي بيانات موجودة مسبقًا (مثلًا من زحف مجموع الفتاوى)
-    existing_keys = {_dedup_key(item) for item in merged}
-
-    for name, url in FATWAS_DB_SOURCES.items():
-        logger.info(f"⬇️ تحميل: {name} من {url}")
-        try:
-            r = requests.get(url, timeout=120)
-            r.raise_for_status()
-            items = r.json()
-        except Exception as e:
-            logger.error(f"فشل تحميل {name}: {e}")
-            raise RuntimeError(f"فشل تحميل '{name}': {e}")
-
-        added = 0
-        for item in items:
-            key = _dedup_key(item, source_name=name)
-            if key in existing_keys:
-                continue
-            merged.append({
-                "title": item.get("title", ""),
-                "question": item.get("question", ""),
-                "answer": item.get("answer", ""),
-                "url": item.get("link", ""),
-                "audio": item.get("audio"),
-            })
-            existing_keys.add(key)
-            added += 1
-        logger.info(f"✅ {name}: {added} فتوى جديدة (من أصل {len(items)} في الملف المصدر)")
-
-    _local_index = merged
-    split_and_save_index()
-    logger.info(f"🎉 تم بناء الفهرس المحلي بالكامل: {len(merged)} فتوى")
-    return len(merged)
-
-def crawl_majmou_fatawa(progress_cb=None) -> int:
-    """
-    يزحف مباشرة على قسم 'مجموع الفتاوى' (kind=1) من موقع binbaz.org.sa
-    — القسم الوحيد غير المتوفر في قاعدة بيانات GitHub الجاهزة.
-    يستخرج فقط العنوان/السؤال/الرابط (بدون الجواب الكامل، لأن جلب كل صفحة
-    فتوى على حدة لآلاف الفتاوى بطيء جدًا) — الجواب يُجلب لاحقًا تلقائيًا
-    عند الحاجة الفعلية (عند تطابق سؤال المستخدم مع هذه الفتوى تحديدًا).
-    """
-    global _local_index
-    existing_urls = {item.get("url") for item in _local_index}
-    added_total = 0
-
-    try:
-        r = session.get(f"{BINBAZ_BASE}/fatwas/kind/1", timeout=30)
-        r.raise_for_status()
-    except Exception as e:
-        raise RuntimeError(f"تعذر الوصول لقسم مجموع الفتاوى: {e}")
-
-    soup = BeautifulSoup(r.text, "html.parser")
-    max_page = 1
-    for a in soup.find_all("a", href=True):
-        m = re.search(r"[?&]page=(\d+)", a["href"])
-        if m:
-            max_page = max(max_page, int(m.group(1)))
-
-    logger.info(f"📖 مجموع الفتاوى: {max_page} صفحة سيتم زحفها")
-
-    for page in range(1, max_page + 1):
-        url = f"{BINBAZ_BASE}/fatwas/kind/1?page={page}"
-        try:
-            r = session.get(url, timeout=30)
-            r.raise_for_status()
-        except Exception as e:
-            logger.warning(f"فشل جلب صفحة {page}: {e}")
-            continue
-
-        page_soup = BeautifulSoup(r.text, "html.parser")
-        for heading in page_soup.find_all(["h1", "h2"]):
-            link = heading.find("a", href=True)
-            if not link or "/fatwas/" not in link["href"]:
-                continue
-            title = clean_text(link.get_text(" ", strip=True))
-            href = link["href"]
-            if href.startswith("/"):
-                href = BINBAZ_BASE + href
-            if href in existing_urls:
-                continue
-
-            question = ""
-            sibling = heading.find_next_sibling()
-            hops = 0
-            while sibling and hops < 4:
-                if sibling.name == "p":
-                    txt = clean_text(sibling.get_text(" ", strip=True))
-                    if txt:
-                        question = txt
-                        break
-                sibling = sibling.find_next_sibling()
-                hops += 1
-
-            _local_index.append({"title": title, "question": question, "answer": "", "url": href, "audio": None})
-            existing_urls.add(href)
-            added_total += 1
-
-        if progress_cb and page % 20 == 0:
-            progress_cb(page, max_page, added_total)
-        time.sleep(0.5)
-
-    split_and_save_index()
-
-    logger.info(f"🎉 تم زحف مجموع الفتاوى: {added_total} فتوى جديدة")
-    return added_total
-
-def normalize_arabic(text: str) -> str:
-    """تطبيع النص العربي لتحسين دقة المطابقة: إزالة التشكيل، توحيد الألف والهمزات والتاء المربوطة."""
-    if not text:
-        return ""
-    text = re.sub(r"[\u064B-\u065F\u0670]", "", text)  # إزالة التشكيل
-    text = re.sub(r"[إأآا]", "ا", text)
-    text = re.sub(r"ى", "ي", text)
-    text = re.sub(r"ة", "ه", text)
-    text = re.sub(r"ؤ", "و", text)
-    text = re.sub(r"ئ", "ي", text)
-    text = re.sub(r"ـ+", "", text)  # التطويل
-    text = re.sub(r"[^\w\s]", " ", text)  # إزالة علامات الترقيم
-    text = re.sub(r"\s+", " ", text).strip()
-    # إهمال "ال" التعريف من بداية كل كلمة (زنا/الزنا تصبحان نفس الشكل)
-    words = text.split()
-    words = [w[2:] if w.startswith("ال") and len(w) > 4 else w for w in words]
-    text = " ".join(words)
-    return text
-
-def strip_ruling_prefix(text: str) -> str:
-    """إزالة عبارة 'ما حكم' أو 'حكم' من بداية السؤال قبل البحث، ليتم البحث بالموضوع فقط."""
-    t = text.strip()
-    t = re.sub(r"^(ما\s+حكم|حكم)\s+", "", t)
-    return t.strip() or text.strip()
-
-def get_local_candidates(query: str, min_score: int = 75) -> List[Dict[str, str]]:
-    """
-    يعيد كل الفتاوى التي تتجاوز عتبة التشابه النصي الأدنى — بلا تحديد عدد ثابت،
-    فقد تكون النتيجة أقل من ذلك أو أكثر حسب عدد الفتاوى القريبة فعليًا من السؤال.
-    تُستخدم هذه القائمة لاحقًا كمُدخل لـ DeepSeek ليختار الأدق دلاليًا بينها.
-    """
-    if not _local_index:
-        return []
-
-    q_norm = normalize_arabic(strip_ruling_prefix(query))
-    scored = []
-
-    for item in _local_index:
-        q_field = normalize_arabic(item.get("question", ""))
-        t_field = normalize_arabic(item.get("title", ""))
-
-        if HAS_RAPIDFUZZ:
-            score_q = fuzz.token_set_ratio(q_norm, q_field) if q_field else 0
-            score_t = fuzz.token_set_ratio(q_norm, t_field) if t_field else 0
-            score = max(score_q, score_t)
-        else:
-            haystack = f"{t_field} {q_field}"
-            q_words = set(q_norm.split())
-            h_words = set(haystack.split())
-            score = (len(q_words & h_words) / max(len(q_words), 1)) * 100
-
-        if score >= min_score:
-            scored.append((score, item))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [item for score, item in scored]
-
-
-def _build_kimi_prompt(query: str, candidates: List[Dict[str, str]], extra_chars: int) -> str:
-    lines = []
-    for i, c in enumerate(candidates):
-        title = c.get("title", "")
-        line = f"{i+1}. {title}"
-        if extra_chars > 0:
-            snippet = (c.get("question") or "")[:extra_chars]
-            if snippet:
-                line += f" — {snippet}"
-        lines.append(line)
-    block = "\n".join(lines)
-    return (
-        f"سؤال المستخدم: {query}\n\n"
-        f"قائمة عناوين فتاوى مرشحة:\n{block}\n\n"
-        "اختر العنوان الوحيد الأدق لسؤال المستخدم من القائمة أعلاه، وأرسل لي هذا العنوان "
-        "كما هو مكتوب تمامًا بلا أي إضافة. إن لم يطابق أي عنوان السؤال فعليًا، أرسل فقط: لا يوجد"
-    )
-
-def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional[Dict[str, str]]:
-    """
-    يرسل السؤال + عناوين الفتاوى المرشحة (مع أكبر عدد ممكن من أحرف السؤال الإضافية
-    طالما يبقى الطلب ضمن حد آمن لطول رابط GET) إلى Kimi، ليختار العنوان الأدق دلاليًا.
-    """
-    if not candidates:
-        return None
-
-    MAX_TOTAL = 6000  # حد آمن لطول رابط GET الكلي
-    OVERHEAD = 350     # هامش لرابط الـ API + معامل model + ترميز URL التقريبي
-
-    chosen_candidates = candidates
-    chosen_prompt = None
-    for extra_chars in (120, 80, 50, 25, 0):
-        prompt = _build_kimi_prompt(query, chosen_candidates, extra_chars)
-        if OVERHEAD + len(prompt) <= MAX_TOTAL:
-            chosen_prompt = prompt
-            break
-
-    if chosen_prompt is None:
-        # حتى العناوين وحدها (بلا أي أحرف إضافية) أطول من الحد المسموح
-        # → نقتصر تدريجيًا على أقل عدد من العناوين يضمن نجاح الطلب دائمًا
-        trimmed = list(candidates)
-        while trimmed:
-            prompt = _build_kimi_prompt(query, trimmed, 0)
-            if OVERHEAD + len(prompt) <= MAX_TOTAL:
-                chosen_prompt = prompt
-                chosen_candidates = trimmed
-                break
-            trimmed = trimmed[:-1]
-        if chosen_prompt is None:
-            logger.warning("تعذر بناء طلب Kimi ضمن حد الطول المسموح حتى بعنوان واحد")
-            return None
-
-    endpoint = "https://kimi-api-hoogai.vercel.app/api"
-    params = {"prompt": chosen_prompt, "model": "kimi"}
-
-    try:
-        r = requests.get(endpoint, params=params, timeout=30)
-        r.raise_for_status()
-        try:
-            data = r.json()
-            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
-        except ValueError:
-            reply = r.text
-        reply = clean_text(reply)
-    except Exception as e:
-        logger.warning(f"Kimi فشل: {e}")
-        return None
-
-    if not reply or "لا يوجد" in reply:
-        logger.info(f"🤖 Kimi: لا يوجد تطابق فعلي بين المرشحين (رد: {reply[:100]})")
-        return None
-
-    # مطابقة العنوان الذي اختاره Kimi مع قائمة المرشحين المُرسَلة تحديدًا (وليس الفهرس كاملًا)
-    reply_norm = normalize_arabic(reply)
-    best_item = None
-    best_score = 0
-    for c in chosen_candidates:
-        c_title_norm = normalize_arabic(c.get("title", ""))
-        score = fuzz.token_set_ratio(reply_norm, c_title_norm) if HAS_RAPIDFUZZ else (
-            100 if reply_norm == c_title_norm else 0
-        )
-        if score > best_score:
-            best_score = score
-            best_item = c
-
-    if best_item and best_score >= 80:
-        logger.info(f"🤖 Kimi اختار: {best_item.get('title')} (تطابق {best_score:.0f}%)")
-        return best_item
-
-    logger.info(f"رد Kimi ({reply[:60]}) لم يُطابَق أي عنوان من المرشحين المُرسَلين")
-    return None
-
-def ai_search_binbaz_title(query: str) -> Optional[str]:
-    """
-    يرسل السؤال لواجهة GPT (عبر POST) ليبحث عن فتوى الشيخ ابن باز المناسبة
-    ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
-    """
-    prompt = (
-        f"ابحث عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
-        "أرسل لي فقط عنوان الفتوى كما هو مكتوب، بلا أي شرح أو نص إضافي. "
-        "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
-    )
-    endpoint = "https://gpt-api-hoogai.vercel.app/api"
-    payload = {
-        "model": "gpt-5",
-        "system prompt": "أنت مساعد بحث دقيق عن فتاوى الشيخ ابن باز، تجيب بعنوان الفتوى فقط بلا أي إضافة.",
-        "prompt": prompt,
-    }
-
-    try:
-        r = requests.post(endpoint, json=payload, timeout=30)
-        r.raise_for_status()
-        try:
-            data = r.json()
-            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
-        except ValueError:
-            reply = r.text
-        reply = clean_text(reply)
-    except Exception as e:
-        logger.warning(f"GPT-search فشل: {e}")
-        return None
-
-    if not reply or "لا يوجد" in reply:
-        logger.info(f"🔎 GPT-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
-        return None
-
-    logger.info(f"🔎 GPT-search أعاد العنوان: {reply}")
-    return reply
-
-def ai_search_binbaz_title_deepseek(query: str) -> Optional[str]:
-    """
-    الاحتياطي الأول (بين GPT-search والفلتر النصي): يرسل السؤال لواجهة DeepSeek
-    (عبر POST، بتفعيل التفكير والبحث) ليبحث عن فتوى الشيخ ابن باز المناسبة
-    ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
-    """
-    prompt = (
-        f"ابحث عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
-        "أرسل لي فقط عنوان الفتوى كما هو مكتوب، بلا أي شرح أو نص إضافي. "
-        "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
-    )
-    endpoint = "https://deepseek-api-hoogai.vercel.app/api"
-    payload = {
-        "model": "expert",
-        "system_prompt": "أنت مساعد بحث دقيق عن فتاوى الشيخ ابن باز، تجيب بعنوان الفتوى فقط بلا أي إضافة.",
-        "prompt": prompt,
-        "thinking_enabled": True,
-        "search_enabled": True,
-    }
-
-    try:
-        r = requests.post(endpoint, json=payload, timeout=45)
-        r.raise_for_status()
-        try:
-            data = r.json()
-            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
-        except ValueError:
-            reply = r.text
-        reply = clean_text(reply)
-    except Exception as e:
-        logger.warning(f"DeepSeek-search فشل: {e}")
-        return None
-
-    if not reply or "لا يوجد" in reply:
-        logger.info(f"🔎 DeepSeek-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
-        return None
-
-    logger.info(f"🔎 DeepSeek-search أعاد العنوان: {reply}")
-    return reply
-
-def match_title_in_index(ai_title: str, min_score: int = 80) -> Optional[Dict[str, str]]:
-    """يبحث عن العنوان الذي أعاده الذكاء الاصطناعي داخل الفهرس المحلي بمطابقة تقريبية."""
-    if not _local_index or not ai_title:
-        return None
-
-    t_norm = normalize_arabic(ai_title)
-    best_item = None
-    best_score = 0
-
-    for item in _local_index:
-        item_title = normalize_arabic(item.get("title", ""))
-        if not item_title:
-            continue
-        score = fuzz.token_set_ratio(t_norm, item_title) if HAS_RAPIDFUZZ else (
-            100 if t_norm == item_title else 0
-        )
-        if score > best_score:
-            best_score = score
-            best_item = item
-
-    if best_item and best_score >= min_score:
-        logger.info(f"✅ تطابق العنوان في الفهرس بنسبة {best_score:.0f}% — {best_item.get('url')}")
-        return best_item
-
-    logger.info(f"لم يُطابَق العنوان المُرجَع ({ai_title[:60]}) بأي فتوى في الفهرس (أفضل نسبة {best_score:.0f}%)")
-    return None
-
-def search_local_index_via_candidates(query: str) -> Optional[Dict[str, str]]:
-    """
-    الطريقة الاحتياطية الثانية (الأخيرة محليًا): تصفية نصية لكل الفتاوى القريبة
-    من السؤال (بلا عدد ثابت)، ثم Kimi العادي يختار الأدق دلاليًا من بين عناوين هذه القائمة.
-    """
-    candidates = get_local_candidates(query, min_score=75)
-    if not candidates:
-        logger.info("الفهرس المحلي (احتياطي): لا يوجد أي مرشح قريب")
-        return None
-
-    chosen = ai_pick_fatwa_kimi(query, candidates)
-    if chosen:
-        return chosen
-
-    logger.info("لم يُحسم تطابق واضح عبر Kimi (احتياطي) بين المرشحين المحليين")
-    return None
-
-def search_local_index(query: str) -> Optional[Dict[str, str]]:
-    """
-    ترتيب المحاولة:
-    1) GPT-search يبحث بنفسه عن الفتوى ويعيد عنوانها.
-    2) DeepSeek-search (احتياطي أول) — نفس الفكرة، مصدر مختلف.
-    3) تصفية نصية + اختيار Kimi العادي من قائمة مرشحين (احتياطي ثانٍ وأخير محليًا).
-    """
-    ai_title = ai_search_binbaz_title(query)
-    if ai_title:
-        matched = match_title_in_index(ai_title)
-        if matched:
-            return matched
-        logger.info("عنوان GPT-search لم يُطابَق أي فتوى في الفهرس — الانتقال لـ DeepSeek-search")
-    else:
-        logger.info("GPT-search لم يُرجع عنوانًا — الانتقال لـ DeepSeek-search")
-
-    ai_title_ds = ai_search_binbaz_title_deepseek(query)
-    if ai_title_ds:
-        matched_ds = match_title_in_index(ai_title_ds)
-        if matched_ds:
-            return matched_ds
-        logger.info("عنوان DeepSeek-search لم يُطابَق أي فتوى في الفهرس — الانتقال للطريقة الاحتياطية")
-    else:
-        logger.info("DeepSeek-search لم يُرجع عنوانًا — الانتقال للطريقة الاحتياطية")
-
-    fallback_result = search_local_index_via_candidates(query)
-    if fallback_result:
-        return fallback_result
-
-    logger.info("فشلت الطرق المحلية الثلاث (GPT-search وDeepSeek-search والاحتياطية) — سيتم البحث عبر الإنترنت")
-    return None
-
-# ========== البحث عبر Brave Search API (المصدر الأساسي — رسمي ومضمون) ==========
-def search_binbaz_brave(query: str) -> Optional[str]:
-    """
-    يبحث عبر Brave Search API الرسمي.
-    يجب ضبط متغير البيئة BRAVE_API_KEY.
-    الخطة المجانية: ~2000 استعلام شهريًا.
-    """
-    if not BRAVE_API_KEY:
-        logger.warning("BRAVE_API_KEY غير مضبوط — تخطي البحث عبر Brave")
-        return None
-
-    search_term = f"{query} site:binbaz.org.sa"
-    endpoint = "https://api.search.brave.com/res/v1/web/search"
-    headers = {
-        "Accept": "application/json",
-        "X-Subscription-Token": BRAVE_API_KEY,
-    }
-    params = {"q": search_term, "count": 5}
-
-    try:
-        logger.info(f"🔍 Brave: {search_term}")
-        r = requests.get(endpoint, headers=headers, params=params, timeout=15)
-        r.raise_for_status()
-        data = r.json()
-    except Exception as e:
-        logger.warning(f"Brave search failed: {e}")
-        return None
-
-    results = (data.get("web", {}) or {}).get("results", [])
-    for item in results:
-        url = item.get("url", "")
-        if "binbaz.org.sa" in url:
-            logger.info(f"Brave found: {url}")
-            return url
-
-    logger.info("Brave: لا توجد نتائج من binbaz.org.sa لهذا الاستعلام")
-    return None
-
-# ========== البحث عبر SearXNG (احتياطي إذا فشل Brave أو انتهت حصته) ==========
-def search_binbaz_searxng(query: str) -> Optional[str]:
-    """
-    يبحث عبر سيرفر SearXNG ذاتي الاستضافة (JSON API).
-    يجب ضبط متغير البيئة SEARXNG_URL على رابط السيرفر، مثال:
-    SEARXNG_URL=https://your-searxng-instance.onrender.com
-    """
-    if not SEARXNG_URL:
-        logger.warning("SEARXNG_URL غير مضبوط — تخطي البحث عبر SearXNG")
-        return None
-
-    search_term = f"{query} site:binbaz.org.sa"
-    endpoint = f"{SEARXNG_URL}/search"
-    params = {
-        "q": search_term,
-        "format": "json",
-        "language": "ar",
-        "categories": "general",
-    }
-
-    try:
-        logger.info(f"🔍 SearXNG: {search_term}")
-        r = session.get(endpoint, params=params, timeout=15)
-        r.raise_for_status()
-        data = r.json()
-    except Exception as e:
-        logger.warning(f"SearXNG failed: {e}")
-        return None
-
-    results = data.get("results", [])
-    for item in results:
-        url = item.get("url", "")
-        if "binbaz.org.sa" in url:
-            logger.info(f"SearXNG found: {url}")
-            return url
-
-    logger.info("SearXNG: لا توجد نتائج من binbaz.org.sa لهذا الاستعلام")
-    return None
-
-# ========== البحث الاحتياطي (DuckDuckGo + Bing) — يُستخدم فقط إذا فشل SearXNG ==========
-def search_binbaz_fallback(query: str) -> Optional[str]:
-    try:
-        search_term = f"{query} ابن باز"
-        ddg_url = f"https://html.duckduckgo.com/html/?q={quote(search_term)}"
-        logger.info(f"🔍 DuckDuckGo (احتياطي): {ddg_url}")
-        html = fetch_page(ddg_url, timeout=10)
-        soup = BeautifulSoup(html, "html.parser")
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            if "uddg=" in href:
-                parsed = urlparse(href)
-                real = parse_qs(parsed.query).get("uddg", [None])[0]
-                if real:
-                    real = unquote(real)
-                    if "binbaz.org.sa" in real:
-                        logger.info(f"DuckDuckGo found: {real}")
-                        return real
-    except Exception as e:
-        logger.warning(f"DuckDuckGo failed: {e}")
-
-    try:
-        search_term = f"{query} ابن باز"
-        bing_url = f"https://www.bing.com/search?q={quote(search_term)}"
-        logger.info(f"🔍 Bing (احتياطي): {bing_url}")
-        html = fetch_page(bing_url, timeout=10)
-        soup = BeautifulSoup(html, "html.parser")
-        for a in soup.select("li.b_algo h2 a"):
-            href = a.get("href")
-            if href and "binbaz.org.sa" in href:
-                logger.info(f"Bing found: {href}")
-                return href
-        for a in soup.find_all("a", href=True):
-            href = a["href"]
-            if "binbaz.org.sa" in href and "bing.com" not in href:
-                logger.info(f"Bing (alt) found: {href}")
-                return href
-    except Exception as e:
-        logger.warning(f"Bing failed: {e}")
-
-    return None
-
-def search_binbaz_online(query: str) -> Optional[str]:
-    """
-    يُستخدم فقط عند عدم وجود تطابق في الفهرس المحلي (فتوى جديدة لم تُفهرَس بعد).
-    ترتيب المحاولة: Brave → SearXNG → كشط احتياطي أخير.
-    """
-    url = search_binbaz_brave(query)
-    if url:
-        return url
-    url = search_binbaz_searxng(query)
-    if url:
-        return url
-    return search_binbaz_fallback(query)
-
-def find_fatwa(query: str) -> Optional[Dict[str, Optional[str]]]:
-    # 1) البحث المحلي أولًا (GPT-search ← DeepSeek-search ← فلتر+Kimi) — الجواب جاهز غالبًا
-    local_hit = search_local_index(query)
-    if local_hit:
-        if (local_hit.get("answer") or "").strip():
-            details = {
-                "title": local_hit.get("title"),
-                "answer": local_hit.get("answer"),
-                "audio": local_hit.get("audio"),
-                "url": local_hit.get("url"),
-            }
-            return details
-        # تطابق محلي بلا جواب مُخزَّن (فتاوى مجموع الفتاوى المزحوفة حديثًا) → نجلب صفحته مباشرة
-        elif local_hit.get("url"):
-            try:
-                details = extract_fatwa_details(local_hit["url"])
-                if details and (details.get("title") or details.get("answer")):
-                    return details
-            except Exception as e:
-                logger.warning(f"فشل جلب صفحة التطابق المحلي: {e}")
-
-    # 2) لم يوجد تطابق محلي كافٍ → نبحث عبر الإنترنت (Brave/SearXNG/كشط احتياطي)
-    for attempt_num in range(1, 4):
-        logger.info(f"🔍 البحث عن: {query} (محاولة {attempt_num}/3)")
-        url = search_binbaz_online(query)
-        if not url:
-            if attempt_num < 3:
-                time.sleep(2)  # انتظار 2 ثانية قبل إعادة المحاولة
-            continue
-        logger.info(f"Extracting from: {url}")
-        try:
-            details = extract_fatwa_details(url)
-            if details and (details.get("title") or details.get("answer")):
-                return details
-        except Exception as e:
-            logger.warning(f"Extraction error: {e}")
-        if attempt_num < 3:
-            time.sleep(2)
-
-    return None
-
-def get_cached_fatwa(query: str):
-    return find_fatwa(query)
-
-async def notify_admins(bot, text: str):
-    """يرسل رسالة لكل المشرفين المسجّلين في ملف البيانات."""
-    data = load_data()
-    admins = set(map(int, data.get("admins", [])))
-    admins.add(OWNER_ID)
-    admins.add(PROTECTED_ADMIN_ID)
-    for admin_id in admins:
-        try:
-            await bot.send_message(chat_id=admin_id, text=text)
-        except Exception as e:
-            logger.warning(f"تعذر إشعار المشرف {admin_id}: {e}")
-
-def admin_only(func):
-    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        user = update.effective_user
-        if not user or not is_admin(user.id):
-            await update.message.reply_text("هذا الأمر للمشرفين فقط.")
-            return
-        return await func(update, context)
-    return wrapper
-
-async def send_long_message(chat_id, text, bot, reply_to=None):
-    max_len = 4000
-    while len(text) > max_len:
-        split_pos = text.rfind(" ", 0, max_len)
-        if split_pos == -1:
-            split_pos = max_len
-        chunk = text[:split_pos].strip()
-        try:
-            await bot.send_message(chat_id=chat_id, text=chunk, reply_to_message_id=reply_to)
-        except Exception:
-            pass
-        text = text[split_pos:].strip()
-    if text:
-        try:
-            await bot.send_message(chat_id=chat_id, text=text, reply_to_message_id=reply_to)
-        except Exception:
-            pass
-
-# ========== دالة إرسال الفتوى ==========
-async def send_fatwa_flow(chat_id, context: ContextTypes.DEFAULT_TYPE, query: str, reply_to_id=None):
-    bot = context.bot
-    progress_msg = await bot.send_message(chat_id=chat_id, text="جارٍ البحث في فتاوى الشيخ ابن باز...",
-                                          reply_to_message_id=reply_to_id)
-    try:
-        result = await asyncio.wait_for(asyncio.to_thread(get_cached_fatwa, query), timeout=120)
-    except asyncio.TimeoutError:
-        result = None
-    except Exception:
-        result = None
-
-    if not result:
-        await progress_msg.edit_text("لم أجد جوابًا مطابقًا. جرّب صياغة أخرى.")
-        return
-
-    title = result.get("title") or "السؤال"
-    answer = result.get("answer") or "لم يتم العثور على نص الجواب الكامل."
-    url = result.get("url") or ""
-
-    if len(answer) > MAX_FATWA_LENGTH:
-        await progress_msg.edit_text("هذا لا يبدو سؤالًا شرعيًا. جرّب صياغة أخرى، أو أرسل سؤالك الشرعي وسأبحث لك عن إجابة.")
-        return
-
-    await progress_msg.delete()
-
-    header = f"*{title}*\n[رابط الفتوى]({url})"
-    await bot.send_message(chat_id=chat_id, text=header, parse_mode="Markdown", disable_web_page_preview=False)
-    await send_long_message(chat_id, answer, bot)
-
-# ========== أوامر المستخدمين ==========
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-    msg = update.message or update.channel_post
-    if user:
-        add_user(user.id)
-        if is_banned(user.id):
+    print("✅ تم استدعاء start!")
+    user_id = update.effective_user.id
+    if user_id not in bot_users:
+        bot_users.add(user_id); save_users()
+    text = custom_start_text if custom_start_text else DEFAULT_START_TEXT
+    keyboard = [[InlineKeyboardButton(link["name"], url=link["url"])] for link in channel_links]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+    try:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode='HTML', disable_web_page_preview=True)
+        await update.message.reply_text("اختر من القائمة:", reply_markup=MAIN_KEYBOARD)
+        print("✅ تم إرسال الرد بنجاح!")
+    except Exception as e:
+        print(f"❌ فشل إرسال الرد: {e}")
+
+async def handle_reply_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = update.message.text.strip()
+    user_id = update.effective_user.id
+    user_channels = [cid for cid, uid in channel_adders.items() if uid == str(user_id)]
+
+    if text == "إضافة قناة أو مجموعة":
+        add_url = f"http://telegram.me/{BOT_USERNAME}?startgroup&startchannel&admin"
+        await update.message.reply_text("أضغط لإضافة قناة أو مجموعة ⬇️", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إضافة البوت", url=add_url)]]))
+        return
+
+    if text == "حذف الرسائل السابقة":
+        if not user_channels:
+            await update.message.reply_text("لا توجد قناة أو مجموعة مضافة")
+            add_url = f"http://telegram.me/{BOT_USERNAME}?startgroup&startchannel&admin"
+            await update.message.reply_text("أضغط لإضافة قناة أو مجموعة ⬇️", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إضافة البوت", url=add_url)]]))
             return
-    if chat:
-        add_chat(chat.id, chat.type, getattr(chat, "title", None), getattr(chat, "username", None))
-
-    if chat and chat.type != "private":
-        if context.args:
-            query = " ".join(context.args)
-            if query.startswith(f"@{BOT_USERNAME}"):
-                query = query[len(f"@{BOT_USERNAME}"):].strip()
-            if query:
-                reply_to_id = msg.message_id if msg else None
-                await send_fatwa_flow(chat.id, context, query, reply_to_id)
-        return
-
-    data = load_data()
-    await update.message.reply_text(
-        data.get("start_message", START_MESSAGE),
-        reply_markup=start_keyboard(),
-        parse_mode="Markdown"
-    )
-
-# ========== معالج القنوات ==========
-async def channel_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.channel_post or not update.channel_post.text:
-        return
-    text = update.channel_post.text.strip()
-    if text.startswith(f"/start@{BOT_USERNAME}"):
-        remaining = text[len(f"/start@{BOT_USERNAME}"):].strip()
-        if remaining:
-            await send_fatwa_flow(
-                update.effective_chat.id,
-                context,
-                remaining,
-                reply_to_id=update.channel_post.message_id
-            )
-
-async def handle_question(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    chat = update.effective_chat
-    if not user or not chat:
-        return
-    add_user(user.id)
-    if is_banned(user.id):
-        return
-    add_chat(chat.id, chat.type, getattr(chat, "title", None), getattr(chat, "username", None))
-    if chat.type != "private":
-        return
-    text = (update.message.text or "").strip()
-    if not text:
-        return
-
-    greetings = [
-        "السلام عليكم", "وعليكم السلام", "السلام ورحمه الله وبركاته",
-        "صباح الخير", "مساء الخير", "مرحبا", "اهلا", "هاي", "هلو"
-    ]
-    if text.lower() in [g.lower() for g in greetings]:
-        await update.message.reply_text("أهلاً بك! أرسل سؤالك الشرعي وسأبحث لك عن إجابة من موقع الشيخ ابن باز.")
-        return
-
-    too_vague = ["حكم", "ما حكم", "ماحكم", "ما الحكم"]
-    if normalize_arabic(text) in [normalize_arabic(v) for v in too_vague]:
-        await update.message.reply_text("سؤالك غير مكتمل. اكتب حكم ماذا بالتحديد؟")
-        return
-
-    await send_fatwa_flow(chat.id, context, text, update.message.message_id)
-
-# ========== حدث إضافة البوت كمشرف ==========
-async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat = update.effective_chat
-    new_status = update.my_chat_member.new_chat_member.status
-    if new_status in ("administrator", "creator"):
-        add_chat(chat.id, chat.type, chat.title, chat.username)
-        logger.info(f"تم تسجيل {chat.type}: {chat.title} ({chat.id})")
-
-# ========== أوامر المشرفين ==========
-@admin_only
-async def upload_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "📤 أرسل الآن ملف فهرس الفتاوى الكامل (بالاسم الأصلي fatwas_index.json).\n"
-        "سيقوم البوت تلقائيًا بتقسيمه لملفين (كل منهما أقل من 25 ميغا) وحفظهما."
-    )
-    context.user_data["awaiting_fatwas_json"] = True
-    global _awaiting_upload_signal
-    _awaiting_upload_signal = True
-
-@admin_only
-async def export_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _local_index:
-        await update.message.reply_text("⚠️ لا يوجد فهرس محلي حاليًا لتصديره.")
-        return
-    split_and_save_index()  # ضمان أن الملفين على القرص مطابقان لما في الذاكرة حاليًا
-    await update.message.reply_text(f"⏳ جارٍ إرسال ملفي الفهرس ({len(_local_index)} فتوى إجمالًا)...")
-    try:
-        for part_path in FATWAS_INDEX_PARTS:
-            with open(part_path, "rb") as f:
-                await update.message.reply_document(document=f, filename=os.path.basename(part_path))
-        await update.message.reply_text(
-            "هذان ملفا الفهرس الحالي (كل منهما أقل من 25 ميغا). لجعلهما دائمين (لا يُفقدان عند إعادة النشر):\n"
-            "١) نزّل الملفين\n"
-            "٢) ضعهما في نفس مجلد bot.py داخل مستودعك على GitHub (يمكن رفع كل منهما عبر واجهة المتصفح بما أن كلًا منهما أقل من 25 ميغا)\n"
-            "٣) ادفعهما (commit + push) وأعد النشر\n"
-            "بعدها سيكون الفهرس موجودًا تلقائيًا مع كل نشر جديد، بلا حاجة لإعادة السحب."
-        )
-    except Exception as e:
-        await update.message.reply_text(f"❌ فشل إرسال الملفين: {e}")
-
-@admin_only
-async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # تأكيد وجود ملفات الفهرس قبل البدء (ينشئ ملفين فارغين إن لم يكونا موجودين)
-    if not index_files_exist():
-        load_local_index()
-
-    starter_id = update.effective_user.id
-    msg = await update.message.reply_text("⏳ جارٍ تحميل قاعدة بيانات الفتاوى من المصدر... قد يستغرق دقيقة أو أكثر.")
-    try:
-        count = await asyncio.to_thread(download_and_build_local_index)
-        success_text = f"✅ نجح سحب قاعدة بيانات الفتاوى.\nعدد الفتاوى الكلي في الفهرس الآن: {count}"
-        await msg.edit_text(success_text)
-        # إشعار بقية المشرفين أيضًا (بخلاف من أرسل الأمر، فهو يرى الرسالة مباشرة أعلاه)
-        data = load_data()
-        admins = set(map(int, data.get("admins", []))) | {OWNER_ID, PROTECTED_ADMIN_ID}
-        admins.discard(starter_id)
-        for admin_id in admins:
+        if len(user_channels) == 1:
+            cid = user_channels[0]
+            current = channel_settings.get(cid, {}).get("auto_delete", True)
+            channel_settings.setdefault(cid, {})["auto_delete"] = not current
+            save_channel_settings()
+            state = "تفعيل" if not current else "تعطيل"
+            await update.message.reply_text(f"تم {state} حذف الرسائل السابقة في قناتك.")
+            return
+        keyboard = []
+        for cid in user_channels:
             try:
-                await context.bot.send_message(chat_id=admin_id, text=f"ℹ️ {success_text}")
-            except Exception as e:
-                logger.warning(f"تعذر إشعار المشرف {admin_id}: {e}")
-    except Exception as e:
-        fail_text = f"❌ فشل سحب قاعدة بيانات الفتاوى.\nالسبب: {e}"
-        await msg.edit_text(fail_text)
-        await notify_admins(context.bot, f"⚠️ {fail_text}\n(حاول /update_fatwas_db مرة أخرى)")
+                chat = await context.bot.get_chat(int(cid)); name = chat.title or chat.username or cid
+            except: name = cid
+            keyboard.append([InlineKeyboardButton(name, callback_data=f"autodel_{cid}")])
+        keyboard.append([InlineKeyboardButton("الكل", callback_data="autodel_all")])
+        await update.message.reply_text("اختر القناة لتفعيل/تعطيل حذف الرسائل السابقة:", reply_markup=InlineKeyboardMarkup(keyboard))
+        return
 
-@admin_only
-async def update_majmou_fatawa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # تأكيد وجود ملفات الفهرس قبل البدء (ينشئ ملفين فارغين إن لم يكونا موجودين)
-    if not index_files_exist():
-        load_local_index()
+    if not user_channels:
+        if text in ("أذكار النوم", "سنن الجمعة", "أذكار وادعية", "أذكار الصباح والمساء"):
+            await update.message.reply_text("لايوجد قناة مضافة")
+            add_url = f"http://telegram.me/{BOT_USERNAME}?startgroup&startchannel&admin"
+            await update.message.reply_text("أضغط لإضافة قناة أو مجموعة ⬇️", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إضافة البوت", url=add_url)]]))
+        return
 
-    starter_id = update.effective_user.id
-    msg = await update.message.reply_text(
-        "⏳ جارٍ زحف قسم 'مجموع الفتاوى' مباشرة من الموقع...\n"
-        "هذا يأخذ وقتًا أطول (قد يصل لعدة دقائق) لأنه يزحف صفحة تلو الأخرى من binbaz.org.sa."
-    )
-    try:
-        added = await asyncio.to_thread(crawl_majmou_fatawa)
-        success_text = f"✅ نجح زحف قسم مجموع الفتاوى.\nفتاوى جديدة أُضيفت: {added}\nإجمالي الفهرس الآن: {len(_local_index)}"
-        await msg.edit_text(success_text)
-        data = load_data()
-        admins = set(map(int, data.get("admins", []))) | {OWNER_ID, PROTECTED_ADMIN_ID}
-        admins.discard(starter_id)
-        for admin_id in admins:
-            try:
-                await context.bot.send_message(chat_id=admin_id, text=f"ℹ️ {success_text}")
-            except Exception as e:
-                logger.warning(f"تعذر إشعار المشرف {admin_id}: {e}")
-    except Exception as e:
-        fail_text = f"❌ فشل زحف قسم مجموع الفتاوى.\nالسبب: {e}"
-        await msg.edit_text(fail_text)
-        await notify_admins(context.bot, f"⚠️ {fail_text}\n(حاول /update_majmou_fatawa مرة أخرى)")
+    if text == "أذكار الصباح والمساء":
+        await update.message.reply_text("أذكار الصباح والمساء مفعلة بالفعل ✅")
+        return
 
-@admin_only
-async def fatwas_db_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    count = len(_local_index)
-    if count:
-        await update.message.reply_text(f"📂 الفهرس المحلي محمّل حاليًا: {count} فتوى.")
+    if text == "أذكار النوم":
+        if len(user_channels) == 1:
+            chat_id = user_channels[0]
+            current = channel_settings.get(chat_id, {}).get("sleep", {}).get("enabled", False)
+            if not current:
+                channel_settings.setdefault(chat_id, {}).setdefault("sleep", {})["enabled"] = True
+                save_channel_settings()
+                await update.message.reply_text("✅ تم تفعيل أذكار النوم. الرجاء إرسال الوقت بصيغة HH:MM (مثال: 22:30).")
+                context.user_data["awaiting_sleep_time"] = chat_id
+            else:
+                channel_settings.setdefault(chat_id, {}).setdefault("sleep", {})["enabled"] = False
+                save_channel_settings()
+                await update.message.reply_text("❌ تم تعطيل أذكار النوم في قناتك.")
+        else:
+            keyboard = []
+            for cid in user_channels:
+                try:
+                    chat = await context.bot.get_chat(int(cid))
+                    name = chat.title or chat.username or cid
+                except:
+                    name = cid
+                keyboard.append([InlineKeyboardButton(name, callback_data=f"select_{cid}_sleep")])
+            await update.message.reply_text("اختر القناة لتفعيل/تعطيل أذكار النوم:", reply_markup=InlineKeyboardMarkup(keyboard))
+        return
+
+    if len(user_channels) == 1:
+        chat_id = user_channels[0]
+        if text == "سنن الجمعة":
+            current = channel_settings.get(chat_id, {}).get("friday", False)
+            channel_settings.setdefault(chat_id, {})["friday"] = not current
+            save_channel_settings()
+            state = "تفعيل" if not current else "تعطيل"
+            await update.message.reply_text(f"تم {state} سنن الجمعة في قناتك.")
+        elif text == "أذكار وادعية":
+            current = channel_settings.get(chat_id, {}).get("tasbih", False)
+            channel_settings.setdefault(chat_id, {})["tasbih"] = not current
+            save_channel_settings()
+            state = "تفعيل" if not current else "تعطيل"
+            await update.message.reply_text(f"تم {state} الأذكار والأدعية في قناتك.")
     else:
-        await update.message.reply_text("⚠️ لا يوجد فهرس محلي محمّل. استخدم /update_fatwas_db لبنائه.")
+        keyboard = []
+        for cid in user_channels:
+            try:
+                chat = await context.bot.get_chat(int(cid)); name = chat.title or chat.username or cid
+            except: name = cid
+            keyboard.append([InlineKeyboardButton(name, callback_data=f"select_{cid}_{text}")])
+        keyboard.append([InlineKeyboardButton("الكل", callback_data=f"select_all_{text}")])
+        await update.message.reply_text("اختر القناة:", reply_markup=InlineKeyboardMarkup(keyboard))
 
-@admin_only
-async def add_users(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    if not msg or not msg.text:
-        return await update.message.reply_text("أرسل القائمة بصيغة:\n- private | None | 123456789")
-    lines = msg.text.split("\n")
-    added = 0
-    for line in lines:
-        match = re.search(r"-?\d{6,}", line)
-        if match:
-            uid = int(match.group())
-            add_user(uid)
-            added += 1
-    await update.message.reply_text(f"✅ تمت إضافة {added} مستخدم.")
+async def inline_select_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query; await query.answer()
+    data = query.data; user_id = query.from_user.id
+    user_channels = [cid for cid, uid in channel_adders.items() if uid == str(user_id)]
 
-@admin_only
-async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    help_text = """
-قائمة أوامر المشرفين
+    if data.startswith("autodel_all"):
+        for cid in user_channels:
+            current = channel_settings.get(cid, {}).get("auto_delete", True)
+            channel_settings.setdefault(cid, {})["auto_delete"] = not current
+        save_channel_settings()
+        await query.edit_message_text("تم تبديل حالة حذف الرسائل السابقة لجميع قنواتك.")
+        return
 
-👥 المستخدمون
-/users_count - عدد المستخدمين
-/ban_user <id> - حظر مستخدم
-/unban_user <id> - فك الحظر
-/broadcast <نص> - إرسال للجميع
-/add_users <قائمة> - إضافة مستخدمين من قائمة
+    if data.startswith("autodel_"):
+        cid = data[len("autodel_"):]
+        current = channel_settings.get(cid, {}).get("auto_delete", True)
+        channel_settings.setdefault(cid, {})["auto_delete"] = not current
+        save_channel_settings()
+        state = "تفعيل" if not current else "تعطيل"
+        await query.edit_message_text(f"تم {state} حذف الرسائل السابقة في القناة المحددة.")
+        return
 
-💬 الدردشات
-/chats_list - عرض الدردشات المسجلة
-/add_chat <id> <نوع> <اسم> - إضافة دردشة
+    if data.startswith("select_all_"):
+        action = data[len("select_all_"):]
+        for cid in user_channels:
+            if action == "سنن الجمعة": channel_settings.setdefault(cid, {})["friday"] = True
+            elif action == "أذكار وادعية": channel_settings.setdefault(cid, {})["tasbih"] = True
+            elif action == "sleep": channel_settings.setdefault(cid, {}).setdefault("sleep", {})["enabled"] = True
+        save_channel_settings()
+        await query.edit_message_text(f"تم تفعيل {action} لجميع قنواتك.")
+        return
 
-🔧 المشرفون
-/add_admin <id> - إضافة مشرف
-/remove_admin <id> - إزالة مشرف
+    parts = data.split("_", 2)
+    if len(parts) == 3 and parts[0] == "select":
+        cid, action = parts[1], parts[2]
+        if action == "سنن الجمعة":
+            current = channel_settings.get(cid, {}).get("friday", False)
+            channel_settings.setdefault(cid, {})["friday"] = not current
+            save_channel_settings()
+            state = "تفعيل" if not current else "تعطيل"
+            await query.edit_message_text(f"تم {state} سنن الجمعة في القناة المحددة.")
+        elif action == "أذكار وادعية":
+            current = channel_settings.get(cid, {}).get("tasbih", False)
+            channel_settings.setdefault(cid, {})["tasbih"] = not current
+            save_channel_settings()
+            state = "تفعيل" if not current else "تعطيل"
+            await query.edit_message_text(f"تم {state} الأذكار والأدعية في القناة المحددة.")
+        elif action == "sleep":
+            current = channel_settings.get(cid, {}).get("sleep", {}).get("enabled", False)
+            if not current:
+                channel_settings.setdefault(cid, {}).setdefault("sleep", {})["enabled"] = True
+                save_channel_settings()
+                await query.edit_message_text("✅ تم تفعيل أذكار النوم في القناة المحددة. الرجاء إرسال الوقت بصيغة HH:MM.")
+                context.user_data["awaiting_sleep_time"] = cid
+            else:
+                channel_settings.setdefault(cid, {}).setdefault("sleep", {})["enabled"] = False
+                save_channel_settings()
+                await query.edit_message_text("❌ تم تعطيل أذكار النوم في القناة المحددة.")
 
-🔗 تخصيص الروابط
-/edit_channel1 <اسم> | <رابط>
-/edit_channel2 <اسم> | <رابط>
+async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_member = update.my_chat_member
+    new_member = chat_member.new_chat_member
+    old_member = chat_member.old_chat_member
+    adder = chat_member.from_user
+    chat_id = str(chat_member.chat.id)
+    chat_title = chat_member.chat.title or chat_member.chat.username or chat_id
 
-📝 تخصيص رسالة البداية
-/set_start_msg <نص>
+    if old_member.status in ("administrator", "creator") and new_member.status not in ("administrator", "creator"):
+        if chat_id in channels:
+            channels.discard(chat_id)
+            save_channels()
+        if chat_id in channel_settings:
+            del channel_settings[chat_id]
+            save_channel_settings()
+        adder_id = channel_adders.pop(chat_id, None)
+        save_channel_adders()
+        if adder_id:
+            try:
+                await context.bot.send_message(chat_id=int(adder_id), text=f"⚠️ تم إزالة البوت من قناة {chat_title}")
+            except: pass
+        return
 
-📂 بيانات البوت
-/sendfile - تحميل ملف بيانات البوت
-/updatefile - تحديث بيانات البوت من ملف
+    if new_member.status in ("administrator", "creator"):
+        if adder:
+            channel_adders[chat_id] = str(adder.id)
+            save_channel_adders()
+        if chat_member.chat.type == "channel":
+            can_send = new_member.can_post_messages
+        else:
+            can_send = new_member.can_send_messages
+        if can_send:
+            if chat_id not in channels:
+                channels.add(chat_id)
+                save_channels()
+                if adder:
+                    try:
+                        await context.bot.send_message(chat_id=adder.id, text=f"✅ تم إضافة البوت إلى {chat_title} بنجاح.")
+                    except: pass
+        else:
+            if adder:
+                try:
+                    await context.bot.send_message(chat_id=adder.id, text=f"⚠️ يجب إعطاء البوت صلاحية إرسال الرسائل في {chat_title} ليعمل بشكل صحيح.")
+                except: pass
 
-📚 قاعدة بيانات الفتاوى
-/update_fatwas_db - تحميل/تحديث الفهرس من GitHub (نور على الدرب + الدروس + الجامع الكبير)
-/update_majmou_fatawa - زحف قسم "مجموع الفتاوى" مباشرة من الموقع (أبطأ، لكنه يكمّل الفهرس)
-/fatwas_db_status - عرض حالة الفهرس المحلي الحالي
-/export_fatwas_db - تصدير الفهرس الحالي كملف (لرفعه للمستودع فيصبح دائمًا)
-/upload_fatwas_db - رفع ملف فهرس فتاوى جاهز مباشرة (بدل التحميل التلقائي)
+async def setstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global waiting_for_start_text
+    if not await is_authorized(update): return
+    waiting_for_start_text = True
+    await update.message.reply_text(
+        "📝 أرسل الآن النص الجديد لرسالة البداية.\n"
+        "يمكنك استخدام HTML لإضافة روابط، مثال:\n"
+        "<code>&lt;a href='الرابط'&gt;أضغط هنا&lt;/a&gt;</code>\n"
+        "للاستعادة الافتراضي: /resetstart",
+        parse_mode='HTML'
+    )
 
-ℹ️ مساعدة
-/admin - هذه القائمة
-"""
+async def resetstart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    save_start_text("")
+    await update.message.reply_text("✅ تمت استعادة رسالة البداية الافتراضية.")
+
+async def admin_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    help_text = (
+        "🛠️ **أوامر المشرفين**\n\n"
+        "📨 **الرسالة الأساسية**:\n"
+        "/setmsg – تعيين رسالة أساسية (صورة، نص، أو الاثنين)\n"
+        "/editmsg – تعديل الرسالة الأساسية\n"
+        "/viewmsg – عرض الرسالة الأساسية\n"
+        "/deletemsg – حذف الرسالة الأساسية\n"
+        "/sendnow – إرسال الرسالة الأساسية الآن\n"
+        "/checkdelete – تشخيص الحذف التلقائي\n"
+        "/settime HH:MM HH:MM – تحديد وقتين للإرسال\n"
+        "/onetime HH:MM – وقت واحد فقط\n"
+        "/twotimes HH:MM HH:MM – الرجوع إلى وقتين\n"
+        "/showtimes – عرض أوقات الإرسال\n"
+        "/checktimes – تشخيص التوقيت\n\n"
+        "📋 **المهام الإضافية**:\n"
+        "/addtask HH:MM [days:0,1,2...] – إضافة مهمة جديدة\n"
+        "/edittaskdays رقم days:0,1,2... – تعديل أيام مهمة أو الأساسية\n"
+        "/listtasks – عرض جميع المهام\n"
+        "/viewtask رقم – معاينة مهمة\n"
+        "/edittask رقم HH:MM – تعديل وقت مهمة\n"
+        "/edittaskmsg رقم – تعديل محتوى مهمة\n"
+        "/removetask رقم – حذف مهمة\n"
+        "/cleartasks – حذف جميع المهام\n\n"
+        "👥 **المستخدمون والقنوات**:\n"
+        "/sendusers – إرسال أي نوع رسالة لجميع المشتركين\n"
+        "/countusers – معرفة عدد المستخدمين\n"
+        "/addadmin @ أو ID – إضافة مشرف\n"
+        "/removeadmin @ أو ID – إزالة مشرف\n"
+        "/listadmins – عرض المشرفين\n"
+        "/addchannel @ – إضافة قناة\n"
+        "/listchannels – عرض جميع القنوات المضافة\n"
+        "/removechannel @ أو ID – حذف قناة أو مجموعة\n"
+        "/changeowner – تغيير مالك قناة (للحالات الطارئة)\n"
+        "/setchannels – تعديل قنوات البوت في البداية\n"
+        "/setstart – تعديل نص رسالة البداية\n"
+        "/resetstart – استعادة النص الافتراضي\n\n"
+        "🔧 **الميزات الخاصة (أذكار النوم، سنن الجمعة، أذكار وادعية)**:\n"
+        "/setsleepmsg – تعيين رسالة أذكار النوم\n"
+        "/setfridaymsg – تعيين رسالة سنن الجمعة\n"
+        "/settasbihmsg – تعيين رسالة الأذكار والأدعية\n"
+        "/setfridaytime HH:MM – ضبط وقت سنن الجمعة\n"
+        "/sendfridaynow – إرسال سنن الجمعة فوراً للقنوات المفعلة\n"
+        "/viewfridaymsg – معاينة رسالة سنن الجمعة\n"
+        "/settasbihtime HH:MM – ضبط وقت الأذكار والأدعية\n"
+        "/togglesleep – تشغيل/تعطيل أذكار النوم عالمياً\n"
+        "/togglefriday – تشغيل/تعطيل سنن الجمعة عالمياً\n"
+        "/toggletasbih – تشغيل/تعطيل الأذكار والأدعية عالمياً\n"
+        "/featurestatus – عرض حالة الميزات\n\n"
+        "📂 **النسخ الاحتياطي**:\n"
+        "/download – تنزيل جميع ملفات البوت (كل ملف منفصل)\n"
+        "/upload – بدء استقبال ملفات البوت لاستعادتها\n"
+        "/done – إنهاء استقبال الملفات وتطبيقها\n"
+        "/senderrors – إرسال ملف الأخطاء\n"
+        "/admin – عرض هذه القائمة"
+    )
     await update.message.reply_text(help_text)
 
-@admin_only
-async def send_file_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not os.path.exists(DATA_FILE):
-        await update.message.reply_text("ملف البيانات غير موجود بعد.")
+async def send_errors(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update):
         return
-    with open(DATA_FILE, "rb") as f:
-        await update.message.reply_document(document=f, filename=DATA_FILE, caption="ملف بيانات البوت الحالي")
-
-@admin_only
-async def request_update_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("من فضلك أرسل ملف JSON الجديد الآن.")
-    context.user_data["awaiting_json"] = True
-
-async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_user or not is_admin(update.effective_user.id):
-        return
-
-    # حالة: رفع ملف فهرس الفتاوى (أولوية، له علامة منفصلة)
-    if context.user_data.get("awaiting_fatwas_json"):
-        doc = update.message.document
-        if not doc or not doc.file_name.endswith(".json"):
-            await update.message.reply_text("الملف غير صحيح. يجب أن يكون ملف JSON.")
-            return
-        try:
-            temp_path = "uploaded_fatwas_temp.json"
-            new_file = await doc.get_file()
-            await new_file.download_to_drive(temp_path)
-            with open(temp_path, "r", encoding="utf-8") as f:
-                uploaded_data = json.load(f)
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
-
-            global _local_index, _awaiting_upload_signal
-            _local_index = uploaded_data
-            split_and_save_index()  # يقسم الملف المرفوع بالاسم الأصلي تلقائيًا لملفين
-            context.user_data["awaiting_fatwas_json"] = False
-            _awaiting_upload_signal = False
-            await update.message.reply_text(
-                f"✅ تم رفع فهرس الفتاوى وتقسيمه تلقائيًا لملفين. عدد الفتاوى: {len(_local_index)}"
+    global error_log_file
+    if os.path.exists(error_log_file) and os.path.getsize(error_log_file) > 0:
+        with open(error_log_file, "rb") as f:
+            await context.bot.send_document(
+                chat_id=update.effective_chat.id,
+                document=f,
+                filename=os.path.basename(error_log_file)
             )
-        except Exception as e:
-            await update.message.reply_text(f"فشل في رفع الملف: {e}")
-        return
+    else:
+        await update.message.reply_text("⚠️ لا يوجد ملف أخطاء حالياً أو أنه فارغ.")
 
-    if not context.user_data.get("awaiting_json"):
-        return
-
-    doc = update.message.document
-    if not doc or not doc.file_name.endswith(".json"):
-        await update.message.reply_text("الملف غير صحيح. يجب أن يكون ملف JSON.")
-        return
-
+async def addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args: return await update.message.reply_text("❌ يرجى كتابة الأمر بالشكل:\n/addchannel @username")
+    raw = context.args[0]
+    if raw.startswith("@"): raw = raw[1:]
+    full_username = "@" + raw
     try:
-        new_file = await doc.get_file()
-        await new_file.download_to_drive(DATA_FILE)
-        context.user_data["awaiting_json"] = False
-        await update.message.reply_text("✅ تم تحديث بيانات البوت بنجاح!")
-    except Exception as e:
-        await update.message.reply_text(f"فشل في تحديث الملف: {e}")
+        chat = await context.bot.get_chat(full_username)
+        chat_id = str(chat.id)
+        if chat_id in channels: return await update.message.reply_text("ℹ️ هذه القناة مضافة بالفعل.")
+        channels.add(chat_id); save_channels()
+        await update.message.reply_text(f"✅ تمت إضافة القناة {full_username} بنجاح.")
+    except: await update.message.reply_text("❌ لم يتم العثور على القناة.")
 
-@admin_only
-async def users_count(update, context): 
-    data = load_data()
-    await update.message.reply_text(f"عدد المستخدمين: {len(data['users'])}")
+async def countusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    await update.message.reply_text(f"👥 عدد المستخدمين المشتركين حالياً: {len(bot_users)}")
 
-@admin_only
-async def chats_list(update, context): 
-    chats = load_data().get("chats", [])
-    if not chats: return await update.message.reply_text("لا توجد محادثات.")
-    await update.message.reply_text("\n".join(f"- {c['type']} | {c.get('title','')} | {c['chat_id']}" for c in chats))
+async def checktimes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    now_utc = datetime.now(timezone.utc)
+    now_sa = (now_utc.hour + 3) % 24
+    text = f"🕰️ الوقت الحالي (UTC): {now_utc.hour:02d}:{now_utc.minute:02d}\n"
+    text += f"🕰️ الوقت التقريبي (السعودية): {now_sa:02d}:{now_utc.minute:02d}\n\n"
+    text += f"📋 أوقات الإرسال المخزنة:\n☀️ الصباح: {schedule_times.get('morning', 'غير محدد')}\n🌙 المساء: {schedule_times.get('evening', 'غير محدد')}\n"
+    if schedule_times.get("single_time"): text += f"🕒 وقت واحد مفعل: {schedule_times['single_time']}\n"
+    await update.message.reply_text(text)
 
-@admin_only
-async def set_start_msg(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /set_start_msg النص")
-    data = load_data()
-    data["start_message"] = " ".join(context.args)
-    save_data(data)
-    await update.message.reply_text("تم.")
-
-@admin_only
-async def edit_channel1(update, context):
-    if not context.args or "|" not in " ".join(context.args): return await update.message.reply_text("استخدم: /edit_channel1 الاسم | الرابط")
-    name, url = " ".join(context.args).split("|",1)
-    data = load_data()
-    data["channels"][0] = [name.strip(), url.strip()]
-    save_data(data)
-    await update.message.reply_text("تم تعديل القناة الأولى.")
-
-@admin_only
-async def edit_channel2(update, context):
-    if not context.args or "|" not in " ".join(context.args): return await update.message.reply_text("استخدم: /edit_channel2 الاسم | الرابط")
-    name, url = " ".join(context.args).split("|",1)
-    data = load_data()
-    if len(data["channels"]) < 2: data["channels"].append(["",""])
-    data["channels"][1] = [name.strip(), url.strip()]
-    save_data(data)
-    await update.message.reply_text("تم تعديل القناة الثانية.")
-
-@admin_only
-async def add_admin(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /add_admin id")
-    try: uid = int(context.args[0])
-    except: return await update.message.reply_text("آيدي غير صحيح")
-    data = load_data()
-    if uid in data["admins"]: return await update.message.reply_text("هذا المستخدم مشرف بالفعل.")
-    data["admins"].append(uid)
-    save_data(data)
-    await update.message.reply_text("تم إضافة المشرف.")
-
-@admin_only
-async def remove_admin(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /remove_admin id")
-    try: uid = int(context.args[0])
-    except: return await update.message.reply_text("آيدي غير صحيح")
-    data = load_data()
-    if uid in (OWNER_ID, PROTECTED_ADMIN_ID): return await update.message.reply_text("لا يمكن إزالة هذا المشرف.")
-    if uid in data["admins"]:
-        data["admins"].remove(uid)
-        save_data(data)
-        await update.message.reply_text("تم عزل المشرف.")
-    else: await update.message.reply_text("هذا المستخدم ليس مشرفًا.")
-
-@admin_only
-async def add_chat_cmd(update, context):
-    if len(context.args) < 1: return await update.message.reply_text("استخدم: /add_chat chat_id type title")
-    try: chat_id = int(context.args[0])
-    except: return await update.message.reply_text("chat_id غير صحيح")
-    chat_type = context.args[1] if len(context.args) > 1 else "group"
-    title = " ".join(context.args[2:]) or None
-    add_chat(chat_id, chat_type, title)
-    await update.message.reply_text("تمت إضافة الدردشة.")
-
-
-@admin_only
-async def ban_user(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /ban_user id")
-    try: uid = int(context.args[0])
-    except: return await update.message.reply_text("آيدي غير صحيح")
-    if uid in (OWNER_ID, PROTECTED_ADMIN_ID): return await update.message.reply_text("لا يمكن حظر هذا الحساب.")
-    data = load_data()
-    if uid in data["banned"]: return await update.message.reply_text("المستخدم محظور بالفعل.")
-    data["banned"].append(uid)
-    save_data(data)
-    await update.message.reply_text("تم حظر المستخدم.")
-
-@admin_only
-async def unban_user(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /unban_user id")
-    try: uid = int(context.args[0])
-    except: return await update.message.reply_text("آيدي غير صحيح")
-    data = load_data()
-    if uid in data["banned"]:
-        data["banned"].remove(uid)
-        save_data(data)
-        await update.message.reply_text("تم فك الحظر.")
-    else: await update.message.reply_text("المستخدم غير محظور.")
-
-@admin_only
-async def broadcast(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /broadcast النص")
-    text = " ".join(context.args)
-    users = load_data().get("users", [])
-    sent = 0
-    for uid in users:
+async def listchannels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not channels: return await update.message.reply_text("📭 لا توجد قنوات أو مجموعات مضافة حالياً.")
+    text = "📢 **قائمة القنوات والمجموعات المضافة**:\n\n"
+    for i, chat_id in enumerate(sorted(channels), 1):
         try:
-            await context.bot.send_message(
-                chat_id=uid,
-                text=text,
-                parse_mode="Markdown"
-            )
-            sent += 1
-            await asyncio.sleep(0.05)
-        except Exception as e:
-            logger.warning(f"فشل إرسال إلى {uid}: {e}")
-    await update.message.reply_text(f"تم الإرسال إلى {sent} مستخدم.")
+            chat = await context.bot.get_chat(int(chat_id)); name = f"@{chat.username}" if chat.username else chat.title
+            text += f"{i}. {name} (`{chat_id}`)\n"
+        except: text += f"{i}. `{chat_id}`\n"
+    await update.message.reply_text(text)
 
-# ====================================================================
-# 1. THREADED ASYNC INITIALIZATION ENGINE FOR THE TELEGRAM BOT
-# ====================================================================
+async def removechannel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /removechannel @username أو /removechannel -100123456")
+    identifier = context.args[0]
+    target_id = None
+    if identifier.startswith("@"):
+        try:
+            chat = await context.bot.get_chat(identifier); target_id = str(chat.id)
+        except: return await update.message.reply_text("❌ لم يتم العثور على القناة أو المجموعة.")
+    else: target_id = identifier
+    if target_id not in channels: return await update.message.reply_text("ℹ️ هذه القناة أو المجموعة غير موجودة في قائمة البوت.")
+    channels.discard(target_id); save_channels()
+    await update.message.reply_text(f"✅ تم حذف القناة/المجموعة (`{target_id}`) من قائمة البوت.")
 
-# علامة عامة: هل استُلم رفع يدوي لفهرس الفتاوى أثناء فترة الانتظار عند الإقلاع؟
-_awaiting_upload_signal = False
-
-def run_telegram_bot():
-    """Initializes and isolates the asynchronous event loop environment for your bot."""
-    # Create and force a brand new event loop for this specific background thread
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    
-    # Pre-seed JSON system data structures before launching listeners
-    load_data()
-    load_local_index()
-    
-    # Initialize the complete telegram application bundle
-    bot_app = ApplicationBuilder().token(BOT_TOKEN).connect_timeout(30).read_timeout(30).build()
-
-    # Link your complete array of production interaction handlers
-    bot_app.add_handler(CommandHandler("start", start))
-    bot_app.add_handler(MessageHandler(filters.ChatType.CHANNEL & filters.TEXT, channel_message))
-    bot_app.add_handler(CommandHandler("admin", admin_commands))
-    bot_app.add_handler(CommandHandler("update_fatwas_db", update_fatwas_db))
-    bot_app.add_handler(CommandHandler("update_majmou_fatawa", update_majmou_fatawa))
-    bot_app.add_handler(CommandHandler("fatwas_db_status", fatwas_db_status))
-    bot_app.add_handler(CommandHandler("export_fatwas_db", export_fatwas_db))
-    bot_app.add_handler(CommandHandler("upload_fatwas_db", upload_fatwas_db))
-    bot_app.add_handler(CommandHandler("sendfile", send_file_cmd))
-    bot_app.add_handler(CommandHandler("updatefile", request_update_file))
-    bot_app.add_handler(CommandHandler("add_users", add_users))
-    bot_app.add_handler(CommandHandler("users_count", users_count))
-    bot_app.add_handler(CommandHandler("chats_list", chats_list))
-    bot_app.add_handler(CommandHandler("set_start_msg", set_start_msg))
-    bot_app.add_handler(CommandHandler("edit_channel1", edit_channel1))
-    bot_app.add_handler(CommandHandler("edit_channel2", edit_channel2))
-    bot_app.add_handler(CommandHandler("add_admin", add_admin))
-    bot_app.add_handler(CommandHandler("remove_admin", remove_admin))
-    bot_app.add_handler(CommandHandler("add_chat", add_chat_cmd))
-    bot_app.add_handler(CommandHandler("ban_user", ban_user))
-    bot_app.add_handler(CommandHandler("unban_user", unban_user))
-    bot_app.add_handler(CommandHandler("broadcast", broadcast))
-    bot_app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
-    bot_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
-    bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.ChatType.CHANNEL, handle_question))
-
-    # Internal context method to automatically push global menu command overlays
-    async def set_commands(app_instance):
-        commands = [
-            BotCommand("start", "البحث في فتاوى الشيخ ابن باز (أرسل سؤالك بعد الأمر)"),
-        ]
-        await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeDefault())
-        await app_instance.bot.set_my_commands(commands, scope=BotCommandScopeAllChatAdministrators())
-
-        # إن لم يكن هناك فهرس فتاوى، ننشئ ملفًا فارغًا وننتظر 10 دقائق:
-        # لو رفع أحد المشرفين ملفًا يدويًا (عبر /upload_fatwas_db) خلال هذه المدة،
-        # نُلغي التحميل التلقائي. وإلا (بعد 10 دقائق بلا رفع)، نحمّله تلقائيًا كالمعتاد.
-        if not _local_index:
-            global _awaiting_upload_signal
-            _awaiting_upload_signal = True
-            await notify_admins(
-                app_instance.bot,
-                "⚠️ لم يتم العثور على ملف قاعدة بيانات الفتاوى (fatwas_index.json).\n"
-                "هل تريد رفع ملف فهرس جاهز؟ أرسل /upload_fatwas_db ثم أرفق الملف خلال 10 دقائق.\n"
-                "إن لم يصل أي ملف خلال هذه المدة، سيتم تحميل الفهرس تلقائيًا من المصادر المعتادة."
-            )
-
-            async def _wait_then_maybe_auto_rebuild():
-                global _awaiting_upload_signal
-                waited = 0
-                check_interval = 15
-                max_wait = 600  # 10 دقائق
-                while waited < max_wait:
-                    await asyncio.sleep(check_interval)
-                    waited += check_interval
-                    if _local_index or not _awaiting_upload_signal:
-                        logger.info("تم رفع ملف الفتاوى يدويًا خلال فترة الانتظار — إلغاء التحميل التلقائي")
-                        return
-
-                # انتهت الـ 10 دقائق بلا رفع يدوي → التحميل التلقائي كالمعتاد
-                _awaiting_upload_signal = False
-                try:
-                    count = await asyncio.to_thread(download_and_build_local_index)
-                    await notify_admins(app_instance.bot, f"✅ إعادة البناء التلقائي (الجزء السريع): {count} فتوى.")
-                except Exception as e:
-                    await notify_admins(app_instance.bot, f"❌ فشل إعادة البناء التلقائي (الجزء السريع): {e}")
-                    return
-                try:
-                    added = await asyncio.to_thread(crawl_majmou_fatawa)
-                    await notify_admins(
-                        app_instance.bot,
-                        f"✅ إعادة البناء التلقائي (مجموع الفتاوى): {added} فتوى جديدة.\n"
-                        f"إجمالي الفهرس الآن: {len(_local_index)}"
-                    )
-                except Exception as e:
-                    await notify_admins(app_instance.bot, f"❌ فشل زحف مجموع الفتاوى تلقائيًا: {e}")
-
-            asyncio.create_task(_wait_then_maybe_auto_rebuild())
-
-    bot_app.post_init = set_commands
-
-    print("🤖 Telegram engine starting active background polling context...", flush=True)
-    # close_loop=False is mandatory so python-telegram-bot does not terminate subthread loops
-    bot_app.run_polling(
-        poll_interval=3.0, 
-        drop_pending_updates=False, 
-        close_loop=False, 
-        stop_signals=None
+async def changeowner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update):
+        return
+    context.user_data["change_owner_step"] = "awaiting_chat_id"
+    await update.message.reply_text(
+        "🔄 **تغيير مالك قناة**\n\n"
+        "الخطوة 1/2: أرسل معرف القناة (Chat ID) أو @username الخاص بها."
     )
 
+async def process_changeowner_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_data = context.user_data
+    step = user_data.get("change_owner_step")
+    if not step:
+        return False
 
-# ====================================================================
-# 2. FLASK INSTANTIATION & MAIN ENTRY EXECUTOR
-# ====================================================================
-app = Flask(__name__)
+    if step == "awaiting_chat_id":
+        chat_identifier = update.message.text.strip()
+        target_chat_id = None
 
-BOT_THREAD = None
-BOT_THREAD_LOCK = threading.Lock()
+        if chat_identifier.startswith("@"):
+            try:
+                chat = await context.bot.get_chat(chat_identifier)
+                target_chat_id = str(chat.id)
+            except:
+                await update.message.reply_text("❌ لم يتم العثور على القناة/المجموعة بهذا المعرف، حاول مرة أخرى.")
+                return True
+        else:
+            if not chat_identifier.lstrip('-').isdigit():
+                await update.message.reply_text("❌ المعرف غير صالح. أرسل chat_id رقميًا أو @username.")
+                return True
+            target_chat_id = chat_identifier
 
+        if target_chat_id not in channel_adders:
+            await update.message.reply_text("❌ هذه القناة غير مسجلة في البوت (لم يضفها أحد بعد).")
+            del user_data["change_owner_step"]
+            return True
 
-def start_bot_if_needed():
-    """Start the Telegram bot in production WSGI environments as well as local runs."""
-    global BOT_THREAD
+        user_data["change_owner_chat_id"] = target_chat_id
+        old_owner_id = channel_adders[target_chat_id]
 
-    if BOT_THREAD and BOT_THREAD.is_alive():
+        old_owner_info = f"🆔 الآيدي: `{old_owner_id}`"
+        try:
+            old_user = await context.bot.get_chat(int(old_owner_id))
+            if old_user.username:
+                old_owner_info += f"\n👤 اليوزر: @{old_user.username}"
+            else:
+                old_owner_info += "\n👤 لا يوجد يوزر"
+        except:
+            old_owner_info += "\n⚠️ تعذر جلب معلومات الحساب (قد يكون محذوفاً)"
+
+        user_data["change_owner_step"] = "awaiting_new_id"
+        await update.message.reply_text(
+            f"📌 **المالك الحالي للقناة** `{target_chat_id}`:\n"
+            f"{old_owner_info}\n\n"
+            "الخطوة 2/2: أرسل الآن الآيدي الرقمي للحساب الجديد الذي سيتولى التحكم."
+        )
+        return True
+
+    elif step == "awaiting_new_id":
+        new_id_str = update.message.text.strip()
+        if not new_id_str.lstrip('-').isdigit():
+            await update.message.reply_text("❌ الآيدي يجب أن يكون رقمًا. حاول مرة أخرى.")
+            return True
+
+        new_user_id = int(new_id_str)
+
+        try:
+            await context.bot.get_chat(new_user_id)
+        except:
+            await update.message.reply_text("❌ لا يوجد مستخدم بهذا الآيدي، تأكد من أنه صحيح وأن البوت يستطيع رؤيته.")
+            return True
+
+        chat_id = user_data["change_owner_chat_id"]
+        old_owner_id = channel_adders[chat_id]
+        channel_adders[chat_id] = str(new_user_id)
+        save_channel_adders()
+
+        del user_data["change_owner_step"]
+        del user_data["change_owner_chat_id"]
+
+        await update.message.reply_text(
+            f"✅ تم تغيير مالك القناة بنجاح:\n"
+            f"📌 القناة: `{chat_id}`\n"
+            f"🔄 من: `{old_owner_id}`\n"
+            f"🔄 إلى: `{new_user_id}`"
+        )
+        return True
+
+    return False
+
+async def setmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global awaiting_new_msg
+    if not await is_authorized(update): return
+    awaiting_new_msg = True
+    await update.message.reply_text(
+        "📢 أرسل الآن المحتوى الذي تريد جدولته كرسالة أساسية:\n"
+        "- صورة فقط\n- نص فقط\n- صورة مع تعليق نصي\n\n"
+        "سيتم إرسالها كل يوم. يمكنك تغيير الأيام لاحقاً بـ /edittaskdays 0 days:0,1,2..."
+    )
+
+async def editmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global awaiting_new_msg
+    if not await is_authorized(update): return
+    if scheduled_msg["type"] == "text" and not scheduled_msg.get("text"): return await update.message.reply_text("❌ لا توجد رسالة أساسية. استخدم /setmsg أولاً.")
+    awaiting_new_msg = True
+    await update.message.reply_text("📢 أرسل المحتوى الجديد (صورة، نص، أو صورة مع تعليق).")
+
+async def deletemsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    scheduled_msg["type"] = "text"; scheduled_msg["text"] = ""; scheduled_msg["photo"] = None; scheduled_msg["caption"] = ""; scheduled_msg["days"] = [0,1,2,3,4,5,6]
+    save_scheduled_msg()
+    await update.message.reply_text("✅ تم حذف الرسالة الأساسية.")
+
+async def viewmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if scheduled_msg["type"] == "photo" and scheduled_msg["photo"]:
+        try: await context.bot.send_photo(chat_id=update.effective_chat.id, photo=scheduled_msg["photo"], caption=scheduled_msg["caption"] or "بدون نص")
+        except: await update.message.reply_text("⚠️ تعذر عرض الصورة.")
+    elif scheduled_msg.get("text"): await update.message.reply_text(scheduled_msg["text"], parse_mode='HTML')
+    else: await update.message.reply_text("📭 لا توجد رسالة أساسية.")
+    days_str = ", ".join([DAY_NAMES.get(d, str(d)) for d in scheduled_msg.get("days", [0,1,2,3,4,5,6])])
+    await update.message.reply_text(f"📅 الأيام: {days_str}")
+
+async def checkdelete(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    try: size = os.path.getsize(LAST_MESSAGES_FILE)
+    except: size = -1
+    main_map = last_messages.get("main", {})
+    lines = [
+        f"📁 ملف التتبع: {'موجود' if size >= 0 else 'مفقود'} ({size} بايت)",
+        f"🗂 التصنيفات: {', '.join(last_messages.keys()) or 'لا شيء'}",
+        f"📊 محادثات لديها رسالة أساسية مسجلة: {len(main_map)} من {len(channels)} قناة + {len(bot_users)} مستخدم",
+        "",
+    ]
+    for cid in sorted(channels):
+        on = await auto_delete_enabled(cid)
+        entries = main_map.get(cid)
+        if isinstance(entries, dict): entries = [entries]
+        if entries:
+            parts = []
+            for en in entries:
+                mid = en.get("message_id") if isinstance(en, dict) else en
+                ts = en.get("timestamp") if isinstance(en, dict) else None
+                parts.append(f"{mid} (قبل {(now_ts - ts) // 3600} ساعة)" if ts else str(mid))
+            info = "مسجّلة: " + ", ".join(parts)
+        else:
+            info = "لا توجد رسالة مسجلة"
+        lines.append(f"{cid}\nالحذف: {'✅ مفعّل' if on else '❌ معطّل'} | {info}")
+    text = "\n".join(lines)
+    for i in range(0, len(text), 3800):
+        await update.message.reply_text(text[i:i+3800])
+
+async def sendnow(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if scheduled_msg["type"] == "text" and not scheduled_msg.get("text"): return await update.message.reply_text("❌ لا توجد رسالة أساسية.")
+    if scheduled_msg["type"] == "photo" and not scheduled_msg.get("photo"): return await update.message.reply_text("❌ لا توجد رسالة أساسية.")
+    await broadcast_message(scheduled_msg, "main")
+    await update.message.reply_text("✅ تم إرسال الرسالة الأساسية الآن.")
+
+async def onetime(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /onetime HH:MM\nمثال: /onetime 06:30")
+    time_str = context.args[0]
+    try:
+        h, m = map(int, time_str.split(":"))
+        if not (0 <= h < 24 and 0 <= m < 60): raise ValueError
+    except: return await update.message.reply_text("❌ تنسيق خاطئ. استخدم HH:MM")
+    schedule_times["single_time"] = f"{h:02d}:{m:02d}"; save_schedule_times()
+    await update.message.reply_text(f"✅ تم تعيين وقت واحد للإرسال: {time_str}")
+
+async def twotimes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if len(context.args) != 2: return await update.message.reply_text("❌ استخدم: /twotimes HH:MM HH:MM\nمثال: /twotimes 05:00 17:00")
+    morning_str, evening_str = context.args[0], context.args[1]
+    try:
+        m_h, m_m = map(int, morning_str.split(":")); e_h, e_m = map(int, evening_str.split(":"))
+        if not (0 <= m_h < 24 and 0 <= m_m < 60) or not (0 <= e_h < 24 and 0 <= e_m < 60): raise ValueError
+    except: return await update.message.reply_text("❌ تنسيق خاطئ.")
+    schedule_times["single_time"] = None; schedule_times["morning"] = f"{m_h:02d}:{m_m:02d}"; schedule_times["evening"] = f"{e_h:02d}:{e_m:02d}"; save_schedule_times()
+    await update.message.reply_text(f"✅ تم تعيين وقتين:\nصباحاً: {schedule_times['morning']}\nمساءً: {schedule_times['evening']}")
+
+async def settime(update: Update, context: ContextTypes.DEFAULT_TYPE): await twotimes(update, context)
+
+async def showtimes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if schedule_times.get("single_time"): await update.message.reply_text(f"🕒 وقت الإرسال: {schedule_times['single_time']}")
+    else: await update.message.reply_text(f"🕒 الأوقات:\n☀️ الصباح: {schedule_times['morning']}\n🌙 المساء: {schedule_times['evening']}")
+
+async def sendusers(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global waiting_for_user_msg
+    if not await is_authorized(update): return
+    waiting_for_user_msg = True
+    await update.message.reply_text("📢 أرسل الآن أي شيء (نص، صورة، فيديو، مستند...) وسيتم إرساله إلى جميع المستخدمين المشتركين.")
+
+async def broadcast_to_users(message):
+    global bot_users
+    load_users()
+    if not bot_users: return 0
+    sent = 0
+    for user_id in bot_users:
+        try: await message.copy(chat_id=user_id); sent += 1
+        except: pass
+    return sent
+
+async def edittaskdays(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if len(context.args) < 2: return await update.message.reply_text("❌ استخدم: /edittaskdays رقم days:0,1,2...")
+    try:
+        target = int(context.args[0])
+        if target < 0: raise ValueError
+    except: return await update.message.reply_text("❌ رقم غير صحيح.")
+    days_arg = context.args[1]
+    if not days_arg.startswith("days:"): return await update.message.reply_text("❌ استخدم الصيغة days:0,1,2...")
+    days_str = days_arg[5:]
+    try:
+        days = [int(d.strip()) for d in days_str.split(",") if d.strip()]
+        for d in days:
+            if d not in range(7): raise ValueError
+    except: return await update.message.reply_text("❌ قائمة أيام غير صحيحة.")
+    if target == 0:
+        scheduled_msg["days"] = days; save_scheduled_msg()
+        days_names = ", ".join([DAY_NAMES[d] for d in days])
+        await update.message.reply_text(f"✅ تم تحديث أيام الرسالة الأساسية إلى: {days_names}")
+    else:
+        index = target - 1
+        if index >= len(tasks): return await update.message.reply_text("❌ رقم المهمة غير موجود.")
+        tasks[index]["days"] = days; save_tasks()
+        days_names = ", ".join([DAY_NAMES[d] for d in days])
+        await update.message.reply_text(f"✅ تم تحديث أيام المهمة رقم {target} إلى: {days_names}")
+
+async def addtask(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global waiting_for_task
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /addtask HH:MM [days:0,1,2...]\nمثال: /addtask 08:00 days:4")
+    time_str = context.args[0]
+    try:
+        h, m = map(int, time_str.split(":"))
+        if not (0 <= h < 24 and 0 <= m < 60): raise ValueError
+    except: return await update.message.reply_text("❌ تنسيق خاطئ للوقت.")
+    days = [0,1,2,3,4,5,6]
+    if len(context.args) > 1 and context.args[1].startswith("days:"):
+        days_arg = context.args[1]; days_str = days_arg[5:]
+        try:
+            days = [int(d.strip()) for d in days_str.split(",") if d.strip()]
+            for d in days:
+                if d not in range(7): raise ValueError
+        except: return await update.message.reply_text("❌ قائمة أيام غير صحيحة.")
+    context.user_data["new_task_time"] = f"{h:02d}:{m:02d}"; context.user_data["new_task_days"] = days
+    waiting_for_task = True
+    await update.message.reply_text(f"📢 أرسل الآن المحتوى الذي تريد جدولته (الوقت: {time_str}):\n- صورة فقط\n- نص فقط\n- صورة مع تعليق نصي")
+
+async def listtasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not tasks: return await update.message.reply_text("📭 لا توجد مهام.")
+    text = "📋 **قائمة المهام**:\n\n"
+    for i, task in enumerate(tasks, 1):
+        if task.get("type") == "photo": cap = task.get("caption", "")[:30] or "صورة"
+        else: cap = task.get("text", "")[:30] or "نص"
+        days = task.get("days", [0,1,2,3,4,5,6]); days_str = ", ".join([DAY_NAMES[d] for d in days])
+        text += f"{i}. 🕒 {task['time']} | 📅 {days_str} | {cap}...\n"
+    await update.message.reply_text(text)
+
+async def viewtask(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /viewtask رقم")
+    try:
+        index = int(context.args[0]) - 1
+        if index < 0 or index >= len(tasks): raise ValueError
+    except: return await update.message.reply_text("❌ رقم غير صحيح.")
+    task = tasks[index]
+    days = task.get("days", [0,1,2,3,4,5,6]); days_str = ", ".join([DAY_NAMES[d] for d in days]); extra = f"\n📅 الأيام: {days_str}"
+    if task.get("type") == "photo":
+        try: await context.bot.send_photo(chat_id=update.effective_chat.id, photo=task["photo"], caption=f"🕒 الوقت: {task['time']}{extra}\n📝 النص: {task.get('caption', 'بدون')}")
+        except: await update.message.reply_text(f"🕒 {task['time']}{extra}\n📝 {task.get('caption', 'بدون')}")
+    else:
+        await update.message.reply_text(f"🕒 الوقت: {task['time']}{extra}\n📝 {task.get('text', '')}", parse_mode='HTML')
+
+async def catch_new_msg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global awaiting_new_msg, waiting_for_task, waiting_for_edit, edit_task_index, waiting_for_user_msg, waiting_for_start_text
+
+    if context.user_data is None:
         return
 
-    with BOT_THREAD_LOCK:
-        if BOT_THREAD and BOT_THREAD.is_alive():
+    if context.user_data and "change_owner_step" in context.user_data:
+        handled = await process_changeowner_step(update, context)
+        if handled:
             return
-        BOT_THREAD = threading.Thread(target=run_telegram_bot, daemon=True, name="telegram-bot")
-        BOT_THREAD.start()
 
+    if context.user_data.get("awaiting_sleep_time"):
+        chat_id = context.user_data["awaiting_sleep_time"]
+        time_text = update.message.text.strip()
+        try:
+            h, m = map(int, time_text.split(":"))
+            if not (0 <= h < 24 and 0 <= m < 60): raise ValueError
+        except:
+            await update.message.reply_text("❌ تنسيق خاطئ. أرسل الوقت بصيغة HH:MM (مثال: 22:30).")
+            return
+        channel_settings.setdefault(chat_id, {}).setdefault("sleep", {})["time"] = f"{h:02d}:{m:02d}"
+        save_channel_settings()
+        del context.user_data["awaiting_sleep_time"]
+        await update.message.reply_text(f"✅ تم ضبط وقت أذكار النوم على {time_text} يومياً.")
+        return
 
-@app.route("/")
-def health_status():
-    return "Application Running Securely", 200
+    if context.user_data.get("setting_global"):
+        feature = context.user_data["setting_global"]
+        msg = update.message
+        current_time = None
+        if feature == "friday" and "friday_msg" in global_features and isinstance(global_features["friday_msg"], dict):
+            current_time = global_features["friday_msg"].get("time")
+        new_data = None
+        if msg.photo:
+            new_data = {"type": "photo", "photo": msg.photo[-1].file_id, "caption": msg.caption or "", "text": ""}
+        elif msg.text:
+            new_data = {"type": "text", "text": msg.text, "photo": None, "caption": ""}
+        if new_data is not None:
+            if current_time:
+                new_data["time"] = current_time
+            global_features[feature + "_msg"] = new_data
+            save_global_features()
+        del context.user_data["setting_global"]
+        await update.message.reply_text(f"✅ تم تحديث رسالة {feature} العالمية.")
+        return
 
+    if not await is_authorized(update): return
 
-start_bot_if_needed()
+    msg = update.message
+
+    if waiting_for_user_msg:
+        sent = await broadcast_to_users(msg); waiting_for_user_msg = False
+        await update.message.reply_text(f"✅ تم إرسال الرسالة إلى {sent} مستخدم مشترك.")
+        return
+
+    if waiting_for_start_text:
+        if msg.text: save_start_text(msg.text); waiting_for_start_text = False; await update.message.reply_text("✅ تم تحديث رسالة البداية بنجاح.")
+        else: await update.message.reply_text("❌ أرسل نصاً صالحاً.")
+        return
+
+    if waiting_for_edit:
+        if msg.photo:
+            tasks[edit_task_index].update({"type": "photo", "photo": msg.photo[-1].file_id, "caption": msg.caption or "", "text": ""})
+        elif msg.text:
+            tasks[edit_task_index].update({"type": "text", "text": msg.text, "photo": None, "caption": ""})
+        else:
+            await update.message.reply_text("❌ أرسل صورة أو نصاً.")
+            return
+        save_tasks()
+        waiting_for_edit = False
+        edit_task_index = None
+        await update.message.reply_text("✅ تم تعديل المهمة.")
+        return
+
+    if waiting_for_task:
+        time_str = context.user_data.get("new_task_time", "00:00")
+        days = context.user_data.get("new_task_days", [0,1,2,3,4,5,6])
+        if msg.photo:
+            new_task = {"type": "photo", "photo": msg.photo[-1].file_id, "caption": msg.caption or "", "text": "", "time": time_str, "days": days, "id": uuid.uuid4().hex[:8]}
+        elif msg.text:
+            new_task = {"type": "text", "text": msg.text, "photo": None, "caption": "", "time": time_str, "days": days, "id": uuid.uuid4().hex[:8]}
+        else:
+            await update.message.reply_text("❌ أرسل صورة أو نصاً.")
+            return
+        tasks.append(new_task)
+        save_tasks()
+        waiting_for_task = False
+        await update.message.reply_text(f"✅ تمت إضافة المهمة (الوقت: {time_str}).")
+        return
+
+    if awaiting_new_msg:
+        if msg.photo:
+            scheduled_msg.update({"type": "photo", "photo": msg.photo[-1].file_id, "caption": msg.caption or "", "text": ""})
+        elif msg.text:
+            scheduled_msg.update({"type": "text", "text": msg.text, "photo": None, "caption": ""})
+        else:
+            await update.message.reply_text("❌ أرسل صورة أو نصاً.")
+            return
+        save_scheduled_msg()
+        awaiting_new_msg = False
+        await update.message.reply_text("✅ تم حفظ الرسالة الأساسية بنجاح.")
+        return
+
+def is_today_allowed(days_list):
+    now_sa = datetime.now(timezone.utc) + timedelta(hours=3)
+    return now_sa.weekday() in days_list
+
+_loop_err_seen = {}
+def log_loop_error(tag, e):
+    msg = repr(e)
+    if _loop_err_seen.get(tag) != msg:      # لا نكرر نفس الخطأ كل 10 ثوانٍ
+        _loop_err_seen[tag] = msg
+        logging.error(f"schedule_loop[{tag}]: {msg}")
+
+async def schedule_loop():
+    while True:
+        try:
+            load_schedule_times(); load_tasks(); load_global_features(); load_channel_settings(); load_channels()
+        except Exception as e:
+            log_loop_error("load", e)
+        if len(pre_deleted_keys) > 1000: pre_deleted_keys.clear()
+        now = datetime.now(timezone.utc); now_sa = now + timedelta(hours=3)
+        today = now_sa.weekday(); hour = now.hour; minute = now.minute
+
+        def minutes_until(target_h_sa, target_m):
+            now_sa_min = now_sa.hour * 60 + now_sa.minute
+            target_min = target_h_sa * 60 + target_m
+            diff = target_min - now_sa_min
+            if diff < 0: diff += 24 * 60
+            return diff
+
+        if schedule_times.get("single_time"):
+            try:
+                h, m = map(int, schedule_times["single_time"].split(":"))
+                diff = minutes_until(h, m)
+                if diff == 2 or diff == 1:
+                    key = f"pre_main_{now_sa.strftime('%Y%m%d%H%M')}"
+                    if key not in pre_deleted_keys:
+                        pre_deleted_keys.add(key)
+                        await pre_delete_category("main")
+                if hour == (h - 3) % 24 and minute == m:
+                    if is_today_allowed(scheduled_msg.get("days", [0,1,2,3,4,5,6])): await broadcast_message(scheduled_msg, "main")
+                    await asyncio.sleep(60)
+            except Exception as e: log_loop_error("single", e)
+        else:
+            try:
+                m_h, m_m = map(int, schedule_times["morning"].split(":")); e_h, e_m = map(int, schedule_times["evening"].split(":"))
+                if minutes_until(m_h, m_m) in (1, 2):
+                    key = f"pre_main_m_{now_sa.strftime('%Y%m%d%H%M')}"
+                    if key not in pre_deleted_keys:
+                        pre_deleted_keys.add(key)
+                        await pre_delete_category("main")
+                if minutes_until(e_h, e_m) in (1, 2):
+                    key = f"pre_main_e_{now_sa.strftime('%Y%m%d%H%M')}"
+                    if key not in pre_deleted_keys:
+                        pre_deleted_keys.add(key)
+                        await pre_delete_category("main")
+                if hour == (m_h - 3) % 24 and minute == m_m:
+                    if is_today_allowed(scheduled_msg.get("days", [0,1,2,3,4,5,6])): await broadcast_message(scheduled_msg, "main")
+                    await asyncio.sleep(60)
+                elif hour == (e_h - 3) % 24 and minute == e_m:
+                    if is_today_allowed(scheduled_msg.get("days", [0,1,2,3,4,5,6])): await broadcast_message(scheduled_msg, "main")
+                    await asyncio.sleep(60)
+            except Exception as e: log_loop_error("two_times", e)
+
+        if global_features.get("sleep_enabled", True):
+            for cid, settings in list(channel_settings.items()):
+                sleep_set = settings.get("sleep", {})
+                if sleep_set.get("enabled") and sleep_set.get("time"):
+                    try:
+                        h, m = map(int, sleep_set["time"].split(":"))
+                        if minutes_until(h, m) in (1, 2):
+                            key = f"pre_sleep_{cid}_{now_sa.strftime('%Y%m%d%H%M')}"
+                            if key not in pre_deleted_keys:
+                                pre_deleted_keys.add(key)
+                                if await auto_delete_enabled(cid):
+                                    await delete_previous_message("sleep", cid)
+                        if hour == (h - 3) % 24 and minute == m:
+                            now_ts = datetime.now(timezone.utc)
+                            last_ts = last_sent_times.get(cid, {}).get("sleep")
+                            if last_ts is None or (now_ts - last_ts).total_seconds() > 60:
+                                msg_data = global_features.get("sleep_msg")
+                                if msg_data:
+                                    await send_to_chat(int(cid), msg_data, "sleep")
+                                    last_sent_times.setdefault(cid, {})["sleep"] = now_ts
+                            await asyncio.sleep(1)
+                    except Exception as e: log_loop_error("sleep", e)
+
+        if today == 4 and global_features.get("friday_enabled", True):
+            try:
+                friday_time = global_features.get("friday_msg", {}).get("time", "15:00")
+                h, m = map(int, friday_time.split(":"))
+                if hour == (h - 3) % 24 and minute == m:
+                    msg_data = global_features.get("friday_msg")
+                    if msg_data:
+                        for cid in list(channels):
+                            if channel_settings.get(cid, {}).get("friday", False):
+                                await send_to_chat(int(cid), msg_data)
+                    await asyncio.sleep(60)
+            except Exception as e: log_loop_error("friday", e)
+
+        if global_features.get("tasbih_enabled", True):
+            try:
+                tasbih_time = global_features.get("tasbih_msg", {}).get("time", "08:00")
+                h, m = map(int, tasbih_time.split(":"))
+                if minutes_until(h, m) in (1, 2):
+                    key = f"pre_tasbih_{now_sa.strftime('%Y%m%d%H%M')}"
+                    if key not in pre_deleted_keys:
+                        pre_deleted_keys.add(key)
+                        await pre_delete_category("tasbih")
+                if hour == (h - 3) % 24 and minute == m:
+                    msg_data = global_features.get("tasbih_msg")
+                    if msg_data:
+                        for cid in list(channels):
+                            if channel_settings.get(cid, {}).get("tasbih", False):
+                                await send_to_chat(int(cid), msg_data, "tasbih")
+                    await asyncio.sleep(60)
+            except Exception as e: log_loop_error("tasbih", e)
+
+        for task in tasks:
+            try:
+                t_h, t_m = map(int, task["time"].split(":"))
+                task_id = task.get("id", "")
+                if minutes_until(t_h, t_m) in (1, 2):
+                    key = f"pre_task_{task_id}_{now_sa.strftime('%Y%m%d%H%M')}"
+                    if key not in pre_deleted_keys:
+                        pre_deleted_keys.add(key)
+                        await pre_delete_category(f"task_{task_id}")
+                if hour == (t_h - 3) % 24 and minute == t_m:
+                    if is_today_allowed(task.get("days", [0,1,2,3,4,5,6])): await broadcast_message(task, f"task_{task_id}")
+                    await asyncio.sleep(60)
+            except Exception as e: log_loop_error("tasks", e)
+
+        await asyncio.sleep(10)
+
+async def send_to_chat(chat_id: int, msg_data: dict, category: str = None):
+    try:
+        if category and await auto_delete_enabled(chat_id):
+            await delete_previous_message(category, chat_id)
+        sent = None
+        if msg_data.get("type") == "photo" and msg_data.get("photo"):
+            sent = await app.bot.send_photo(chat_id=chat_id, photo=msg_data["photo"], caption=msg_data.get("caption") or "", parse_mode='HTML')
+        elif msg_data.get("text"):
+            sent = await app.bot.send_message(chat_id=chat_id, text=msg_data["text"], parse_mode='HTML')
+        if sent is not None and category:
+            await track_last_message(category, chat_id, sent.message_id)
+    except Exception as e:
+        logging.error(f"فشل الإرسال إلى {chat_id} ({category}): {e}")
+
+async def edittask(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if len(context.args) < 2: return await update.message.reply_text("❌ استخدم: /edittask رقم HH:MM")
+    try:
+        index = int(context.args[0]) - 1
+        if index < 0 or index >= len(tasks): raise ValueError
+        h, m = map(int, context.args[1].split(":"))
+        if not (0 <= h < 24 and 0 <= m < 60): raise ValueError
+        tasks[index]["time"] = f"{h:02d}:{m:02d}"; save_tasks()
+        await update.message.reply_text(f"✅ تم تعديل وقت المهمة رقم {index+1} إلى {context.args[1]}")
+    except: await update.message.reply_text("❌ رقم غير صحيح أو تنسيق خاطئ.")
+
+async def edittaskmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global waiting_for_edit, edit_task_index
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /edittaskmsg رقم")
+    try:
+        index = int(context.args[0]) - 1
+        if index < 0 or index >= len(tasks): raise ValueError
+        edit_task_index = index; waiting_for_edit = True
+        await update.message.reply_text(f"📢 أرسل المحتوى الجديد للمهمة رقم {index+1} (صورة، نص، أو صورة مع تعليق).")
+    except: await update.message.reply_text("❌ رقم غير صحيح.")
+
+async def removetask(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /removetask رقم")
+    try:
+        index = int(context.args[0]) - 1
+        if index < 0 or index >= len(tasks): raise ValueError
+        removed = tasks.pop(index); save_tasks()
+        await update.message.reply_text(f"✅ تم حذف المهمة: {removed['time']}")
+    except: await update.message.reply_text("❌ رقم غير صحيح.")
+
+async def cleartasks(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    tasks.clear(); save_tasks()
+    await update.message.reply_text("✅ تم حذف جميع المهام.")
+
+async def setchannels(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /setchannels الاسم|الرابط ...")
+    new_links = []
+    for arg in context.args:
+        parts = arg.split("|")
+        if len(parts) == 2: new_links.append({"name": parts[0].strip(), "url": parts[1].strip()})
+        else: return await update.message.reply_text("❌ تنسيق خاطئ.")
+    channel_links.clear(); channel_links.extend(new_links); save_channel_links()
+    await update.message.reply_text("✅ تم تحديث قنوات البوت في رسالة البداية.")
+
+async def addadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /addadmin @ أو ID")
+    identifier = context.args[0]
+    if identifier.startswith("@"): identifier = identifier[1:]
+    try:
+        user = await context.bot.get_chat("@" + identifier); admin_id = user.id
+    except:
+        try: admin_id = int(identifier)
+        except: return await update.message.reply_text("❌ لم يتم العثور على المستخدم.")
+    if admin_id in base_admins: return await update.message.reply_text("ℹ️ مشرف أساسي بالفعل.")
+    if admin_id in extra_admins: return await update.message.reply_text("ℹ️ مشرف إضافي بالفعل.")
+    extra_admins.add(admin_id); save_admins()
+    await update.message.reply_text(f"✅ تمت إضافة المشرف (ID: {admin_id}).")
+
+async def removeadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args: return await update.message.reply_text("❌ استخدم: /removeadmin @ أو ID")
+    identifier = context.args[0]
+    if identifier.startswith("@"): identifier = identifier[1:]
+    try:
+        user = await context.bot.get_chat("@" + identifier); admin_id = user.id
+    except:
+        try: admin_id = int(identifier)
+        except: return await update.message.reply_text("❌ لم يتم العثور على المستخدم.")
+    if admin_id in base_admins: return await update.message.reply_text("❌ لا يمكن إزالة المشرف الأساسي.")
+    if admin_id not in extra_admins: return await update.message.reply_text("ℹ️ ليس مشرفاً إضافياً.")
+    extra_admins.discard(admin_id); save_admins()
+    await update.message.reply_text(f"✅ تمت إزالة المشرف (ID: {admin_id}).")
+
+async def listadmins(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    text = "👤 **المشرفون الأساسيون**:\n"
+    text += f"- المالك: {OWNER_USERNAME} (ID: {OWNER_ID})\n- المشرف الأساسي: {OTHER_ADMIN_USERNAME} (ID: {OTHER_ADMIN_ID})\n"
+    if extra_admins:
+        text += "\n👥 **المشرفون الإضافيون**:\n"
+        for aid in extra_admins:
+            try:
+                chat = await context.bot.get_chat(aid); name = f"@{chat.username}" if chat.username else chat.first_name
+                text += f"- {name} (ID: {aid})\n"
+            except: text += f"- ID: {aid}\n"
+    else: text += "\n⚠️ لا يوجد مشرفون إضافيون."
+    await update.message.reply_text(text)
+
+async def broadcast_message(msg_dict, category="main"):
+    global app
+    if msg_dict.get("type") == "text":
+        if not msg_dict.get("text"): return
+    else:
+        if not msg_dict.get("photo"): return
+    targets = [(cid, True) for cid in list(channels)] + [(uid, False) for uid in list(bot_users)]
+    for chat_id, is_channel in targets:
+        if await auto_delete_enabled(chat_id):
+            await delete_previous_message(category, chat_id)
+        try:
+            if msg_dict.get("type") == "text":
+                sent = await app.bot.send_message(chat_id=int(chat_id), text=msg_dict["text"], parse_mode='HTML')
+            else:
+                sent = await app.bot.send_photo(chat_id=int(chat_id), photo=msg_dict["photo"], caption=msg_dict.get("caption") or "", parse_mode='HTML')
+            await track_last_message(category, chat_id, sent.message_id)
+        except Exception as e:
+            if is_channel:
+                logging.error(f"فشل إرسال [{category}] إلى {chat_id}: {e}")
+
+async def setsleepmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    global awaiting_new_msg
+    awaiting_new_msg = True; context.user_data["setting_global"] = "sleep"
+    await update.message.reply_text("أرسل المحتوى الجديد لأذكار النوم (صورة/نص).")
+
+async def setfridaymsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    global awaiting_new_msg
+    awaiting_new_msg = True; context.user_data["setting_global"] = "friday"
+    await update.message.reply_text("أرسل المحتوى الجديد لسنن الجمعة (صورة/نص).")
+
+async def settasbihmsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    global awaiting_new_msg
+    awaiting_new_msg = True; context.user_data["setting_global"] = "tasbih"
+    await update.message.reply_text("أرسل المحتوى الجديد للأذكار والأدعية (صورة/نص).")
+
+async def setfridaytime(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args:
+        await update.message.reply_text("❌ استخدم: /setfridaytime HH:MM\nمثال: /setfridaytime 14:30")
+        return
+    time_str = context.args[0]
+    try:
+        h, m = map(int, time_str.split(":"))
+        if not (0 <= h < 24 and 0 <= m < 60): raise ValueError
+    except:
+        await update.message.reply_text("❌ تنسيق خاطئ. استخدم HH:MM")
+        return
+    global_features["friday_msg"]["time"] = f"{h:02d}:{m:02d}"
+    save_global_features()
+    await update.message.reply_text(f"✅ تم ضبط وقت سنن الجمعة على {time_str} بتوقيت السعودية.")
+
+async def sendfridaynow(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update):
+        return
+    if not global_features.get("friday_enabled", True):
+        await update.message.reply_text("❌ ميزة سنن الجمعة معطلة عالمياً.")
+        return
+    msg_data = global_features.get("friday_msg")
+    if not msg_data:
+        await update.message.reply_text("❌ لا توجد رسالة سنن جمعة محددة.")
+        return
+    sent = 0
+    for cid in channels:
+        if channel_settings.get(cid, {}).get("friday", False):
+            try:
+                await send_to_chat(int(cid), msg_data)
+                sent += 1
+            except:
+                pass
+    await update.message.reply_text(f"✅ تم إرسال رسالة سنن الجمعة إلى {sent} قناة مفعلة.")
+
+async def viewfridaymsg(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update):
+        return
+    msg_data = global_features.get("friday_msg")
+    if not msg_data:
+        await update.message.reply_text("❌ لا توجد رسالة سنن جمعة محددة.")
+        return
+    if msg_data.get("type") == "photo" and msg_data.get("photo"):
+        try:
+            await context.bot.send_photo(chat_id=update.effective_chat.id, photo=msg_data["photo"], caption=msg_data.get("caption") or "بدون نص")
+        except:
+            await update.message.reply_text("⚠️ تعذر عرض الصورة.")
+    elif msg_data.get("text"):
+        await update.message.reply_text(msg_data["text"], parse_mode='HTML')
+    else:
+        await update.message.reply_text("📭 لا توجد رسالة سنن جمعة.")
+
+async def settasbihtime(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    if not context.args:
+        await update.message.reply_text("❌ استخدم: /settasbihtime HH:MM\nمثال: /settasbihtime 09:00")
+        return
+    time_str = context.args[0]
+    try:
+        h, m = map(int, time_str.split(":"))
+        if not (0 <= h < 24 and 0 <= m < 60): raise ValueError
+    except:
+        await update.message.reply_text("❌ تنسيق خاطئ. استخدم HH:MM")
+        return
+    global_features["tasbih_msg"]["time"] = f"{h:02d}:{m:02d}"
+    save_global_features()
+    await update.message.reply_text(f"✅ تم ضبط وقت أذكار وأدعية على {time_str} بتوقيت السعودية.")
+
+async def toggle_feature(update: Update, context: ContextTypes.DEFAULT_TYPE, feature: str):
+    if not await is_authorized(update): return
+    global_features[feature] = not global_features.get(feature, True)
+    save_global_features()
+    state = "مفعلة" if global_features[feature] else "معطلة"
+    await update.message.reply_text(f"تم {state} الميزة عالميًا.")
+
+async def togglesleep(update: Update, context: ContextTypes.DEFAULT_TYPE): await toggle_feature(update, context, "sleep_enabled")
+async def togglefriday(update: Update, context: ContextTypes.DEFAULT_TYPE): await toggle_feature(update, context, "friday_enabled")
+async def toggletasbih(update: Update, context: ContextTypes.DEFAULT_TYPE): await toggle_feature(update, context, "tasbih_enabled")
+
+async def featurestatus(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    gf = global_features
+    text = f"حالة الميزات:\nأذكار النوم: {'مفعلة' if gf.get('sleep_enabled', True) else 'معطلة'}\n"
+    text += f"سنن الجمعة: {'مفعلة' if gf.get('friday_enabled', True) else 'معطلة'}\n"
+    text += f"أذكار وادعية: {'مفعلة' if gf.get('tasbih_enabled', True) else 'معطلة'}"
+    await update.message.reply_text(text)
+
+async def download_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    await sendalldata(update, context)
+
+async def upload_data(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    await request_updatedata(update, context)
+
+async def sendalldata(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    file_map = {
+        CHANNELS_FILE: os.path.basename(CHANNELS_FILE),
+        SCHEDULE_FILE: os.path.basename(SCHEDULE_FILE),
+        SCHEDULE_TIMES_FILE: os.path.basename(SCHEDULE_TIMES_FILE),
+        ADMINS_FILE: os.path.basename(ADMINS_FILE),
+        TASKS_FILE: os.path.basename(TASKS_FILE),
+        USERS_FILE: os.path.basename(USERS_FILE),
+        CHANNEL_LINKS_FILE: os.path.basename(CHANNEL_LINKS_FILE),
+        START_MSG_FILE: os.path.basename(START_MSG_FILE),
+        CHANNEL_ADDERS_FILE: os.path.basename(CHANNEL_ADDERS_FILE),
+        CHANNEL_SETTINGS_FILE: os.path.basename(CHANNEL_SETTINGS_FILE),
+        GLOBAL_FEATURES_FILE: os.path.basename(GLOBAL_FEATURES_FILE),
+        LAST_MESSAGES_FILE: os.path.basename(LAST_MESSAGES_FILE),
+    }
+    sent_count = 0
+    missing = []
+    empty = []
+    for file_path, display_name in file_map.items():
+        if not os.path.exists(file_path):
+            missing.append(display_name)
+            continue
+        if os.path.getsize(file_path) == 0:
+            empty.append(display_name)
+            continue
+        try:
+            with open(file_path, "rb") as f:
+                await context.bot.send_document(
+                    chat_id=update.effective_chat.id,
+                    document=f,
+                    filename=display_name
+                )
+            sent_count += 1
+        except Exception as e:
+            await update.message.reply_text(f"❌ فشل إرسال {display_name}: {e}")
+    summary = f"✅ تم إرسال {sent_count} ملف."
+    if missing:
+        summary += f"\n⚠️ مفقودة ({len(missing)}): {', '.join(missing)}"
+    if empty:
+        summary += f"\n⚠️ فارغة ({len(empty)}): {', '.join(empty)}"
+    await update.message.reply_text(summary)
+
+async def request_updatedata(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_authorized(update): return
+    global collecting_backup, backup_files_received
+    collecting_backup = True
+    backup_files_received = {}
+    await update.message.reply_text(
+        "📤 الرجاء إرسال ملفات البوت واحدًا تلو الآخر.\n"
+        "عند الانتهاء، أرسل /done لتطبيق التحديث."
+    )
+
+async def handle_backup_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global collecting_backup, backup_files_received
+    if not collecting_backup:
+        return
+    if not update.effective_user or not await is_authorized(update): return
+    doc = update.message.document
+    if not doc: return
+    file_name = doc.file_name
+    if not file_name:
+        await update.message.reply_text("❌ اسم الملف غير معروف.")
+        return
+    new_file = await doc.get_file()
+    temp_dir = "temp_backup_upload"
+    os.makedirs(temp_dir, exist_ok=True)
+    temp_path = os.path.join(temp_dir, file_name)
+    await new_file.download_to_drive(temp_path)
+    backup_files_received[file_name] = temp_path
+    await update.message.reply_text(f"✅ تم استلام {file_name}. أرسل الملف التالي أو /done للإنهاء.")
+
+async def done_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global collecting_backup, backup_files_received
+    if not await is_authorized(update): return
+    if not collecting_backup:
+        await update.message.reply_text("❌ لا توجد عملية استقبال نشطة.")
+        return
+    required_files = {
+        os.path.basename(CHANNELS_FILE): CHANNELS_FILE,
+        os.path.basename(SCHEDULE_FILE): SCHEDULE_FILE,
+        os.path.basename(SCHEDULE_TIMES_FILE): SCHEDULE_TIMES_FILE,
+        os.path.basename(ADMINS_FILE): ADMINS_FILE,
+        os.path.basename(TASKS_FILE): TASKS_FILE,
+        os.path.basename(USERS_FILE): USERS_FILE,
+        os.path.basename(CHANNEL_LINKS_FILE): CHANNEL_LINKS_FILE,
+        os.path.basename(START_MSG_FILE): START_MSG_FILE,
+        os.path.basename(CHANNEL_ADDERS_FILE): CHANNEL_ADDERS_FILE,
+        os.path.basename(CHANNEL_SETTINGS_FILE): CHANNEL_SETTINGS_FILE,
+        os.path.basename(GLOBAL_FEATURES_FILE): GLOBAL_FEATURES_FILE,
+        os.path.basename(LAST_MESSAGES_FILE): LAST_MESSAGES_FILE,
+    }
+    restored = 0
+    missing = []
+    for fname, dest_path in required_files.items():
+        if fname in backup_files_received:
+            src = backup_files_received[fname]
+            try:
+                shutil.copy(src, dest_path)
+                restored += 1
+            except Exception as e:
+                await update.message.reply_text(f"❌ فشل نسخ {fname}: {e}")
+        else:
+            missing.append(fname)
+    for p in backup_files_received.values():
+        if os.path.exists(p):
+            os.remove(p)
+    if os.path.exists("temp_backup_upload"):
+        shutil.rmtree("temp_backup_upload")
+    backup_files_received.clear()
+    collecting_backup = False
+    if missing:
+        await update.message.reply_text(f"⚠️ الملفات التالية لم تُستلم: {', '.join(missing)}. تم استعادة {restored} ملف.")
+    else:
+        await update.message.reply_text(f"✅ تم استعادة جميع ملفات البوت ({restored} ملف).")
+    load_channels(); load_scheduled_msg(); load_schedule_times(); load_admins(); load_tasks(); load_users()
+    load_channel_links(); load_start_text(); load_channel_adders(); load_channel_settings(); load_global_features(); load_last_messages()
+
+def main():
+    global app
+    load_channels(); load_scheduled_msg(); load_schedule_times(); load_admins(); load_tasks()
+    load_users(); load_channel_links(); load_start_text()
+    load_channel_adders(); load_channel_settings(); load_global_features(); load_last_messages()
+
+    app = Application.builder().token(BOT_TOKEN).connect_timeout(30).read_timeout(30).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("addchannel", addchannel))
+    app.add_handler(CommandHandler("listchannels", listchannels))
+    app.add_handler(CommandHandler("removechannel", removechannel))
+    app.add_handler(CommandHandler("changeowner", changeowner))
+    app.add_handler(CommandHandler("admin", admin_help))
+    app.add_handler(CommandHandler("setmsg", setmsg))
+    app.add_handler(CommandHandler("editmsg", editmsg))
+    app.add_handler(CommandHandler("viewmsg", viewmsg))
+    app.add_handler(CommandHandler("deletemsg", deletemsg))
+    app.add_handler(CommandHandler("sendnow", sendnow))
+    app.add_handler(CommandHandler("checkdelete", checkdelete))
+    app.add_handler(CommandHandler("settime", settime))
+    app.add_handler(CommandHandler("onetime", onetime))
+    app.add_handler(CommandHandler("twotimes", twotimes))
+    app.add_handler(CommandHandler("showtimes", showtimes))
+    app.add_handler(CommandHandler("checktimes", checktimes))
+    app.add_handler(CommandHandler("sendusers", sendusers))
+    app.add_handler(CommandHandler("countusers", countusers))
+    app.add_handler(CommandHandler("addadmin", addadmin))
+    app.add_handler(CommandHandler("removeadmin", removeadmin))
+    app.add_handler(CommandHandler("listadmins", listadmins))
+    app.add_handler(CommandHandler("addtask", addtask))
+    app.add_handler(CommandHandler("edittaskdays", edittaskdays))
+    app.add_handler(CommandHandler("listtasks", listtasks))
+    app.add_handler(CommandHandler("viewtask", viewtask))
+    app.add_handler(CommandHandler("edittask", edittask))
+    app.add_handler(CommandHandler("edittaskmsg", edittaskmsg))
+    app.add_handler(CommandHandler("removetask", removetask))
+    app.add_handler(CommandHandler("cleartasks", cleartasks))
+    app.add_handler(CommandHandler("setchannels", setchannels))
+    app.add_handler(CommandHandler("setstart", setstart))
+    app.add_handler(CommandHandler("resetstart", resetstart))
+    app.add_handler(CommandHandler("download", download_data))
+    app.add_handler(CommandHandler("upload", upload_data))
+    app.add_handler(CommandHandler("done", done_upload))
+    app.add_handler(CommandHandler("senderrors", send_errors))
+    app.add_handler(CommandHandler("setsleepmsg", setsleepmsg))
+    app.add_handler(CommandHandler("setfridaymsg", setfridaymsg))
+    app.add_handler(CommandHandler("settasbihmsg", settasbihmsg))
+    app.add_handler(CommandHandler("setfridaytime", setfridaytime))
+    app.add_handler(CommandHandler("sendfridaynow", sendfridaynow))
+    app.add_handler(CommandHandler("viewfridaymsg", viewfridaymsg))
+    app.add_handler(CommandHandler("settasbihtime", settasbihtime))
+    app.add_handler(CommandHandler("togglesleep", togglesleep))
+    app.add_handler(CommandHandler("togglefriday", togglefriday))
+    app.add_handler(CommandHandler("toggletasbih", toggletasbih))
+    app.add_handler(CommandHandler("featurestatus", featurestatus))
+    app.add_handler(MessageHandler(filters.Text(["أذكار النوم", "سنن الجمعة", "أذكار وادعية", "أذكار الصباح والمساء", "حذف الرسائل السابقة", "إضافة قناة أو مجموعة"]), handle_reply_buttons))
+    app.add_handler(CallbackQueryHandler(inline_select_channel, pattern="^(select_|autodel)"))
+    app.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, catch_new_msg))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, catch_new_msg))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_backup_document))
+
+    tracked = sum(len(v) for v in last_messages.values())
+    dlog.info(f"=== بدء التشغيل === قنوات: {len(channels)} | مستخدمون: {len(bot_users)} | محادثات متتبَّعة: {tracked}")
+    loop = asyncio.get_event_loop()
+    loop.create_task(schedule_loop())
+    print("🚀 البوت يعمل الآن...")
+    app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
-    # Second, immediately kick-off Flask to lock and declare Render's mapped port
-    port_binding = int(os.environ.get("PORT", 5000))
-    print(f"🚀 Flask health gateway server binding to port {port_binding}...", flush=True)
-    app.run(host="0.0.0.0", port=port_binding)
+    main()
