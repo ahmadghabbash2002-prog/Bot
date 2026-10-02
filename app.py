@@ -5,6 +5,8 @@ import asyncio
 import logging
 import time
 import threading
+import gzip
+import html as html_lib
 from typing import Optional, Dict, List
 from urllib.parse import quote, unquote, urlparse, parse_qs
 from functools import lru_cache
@@ -12,14 +14,22 @@ from functools import lru_cache
 import requests
 from bs4 import BeautifulSoup
 try:
+    from openai import OpenAI
+    HAS_OPENAI = True
+except ImportError:
+    HAS_OPENAI = False
+try:
     from rapidfuzz import fuzz
     HAS_RAPIDFUZZ = True
 except ImportError:
     HAS_RAPIDFUZZ = False
 from flask import Flask  # Added Flask dependency
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeDefault, BotCommandScopeAllChatAdministrators
+from telegram.constants import ParseMode
+from telegram.error import RetryAfter, Forbidden, BadRequest
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
     MessageHandler,
     ContextTypes,
@@ -37,6 +47,10 @@ asyncio.set_event_loop(loop)
 # ========== CONFIG ========== 
 BOT_TOKEN = "8805438377:AAGq8SzkRmbweSGbKqShFQrZriIpW1G5U0I"
 DEEPSEEK_API_KEY = ""
+# واجهة GPT بصيغة OpenAI (المسار: GPT_BASE_URL + /chat/completions). المفتاح اختياري: اتركه فارغًا إن لم يُطلب.
+GPT_BASE_URL = "https://gpt-api-hoogai.vercel.app/v1"
+GPT_API_KEY = ""
+GPT_MODEL = "gpt-5"
 OWNER_ID = 7517892177
 PROTECTED_ADMIN_ID = 8518959681
 BOT_USERNAME = "A_222h2bot"
@@ -218,7 +232,12 @@ def extract_fatwa_details(url: str) -> Optional[Dict[str, Optional[str]]]:
 
 # ========== كاش يدوي ==========
 # ========== الفهرس المحلي (المصدر الأساسي — بلا حدود وبلا اعتماد على أي طرف خارجي) ==========
-FATWAS_INDEX_FILE = "fatwas_index.json"
+FATWAS_INDEX_FILE = "fatwas_index.json"  # الاسم الأصلي الموحّد (للتوافق الخلفي فقط — لا يُنشأ بعد الآن)
+# الفهرس يُحفَظ دائمًا في ملفين مضغوطين (gzip): fatwas_index_1.json.gz و fatwas_index_2.json.gz
+# السبب: الفهرس نحو 44 ميغا، وتيليغرام لا يسمح للبوت باستقبال ملف أكبر من 20 ميغا،
+# والضغط يُنزل حجم كل ملف إلى بضع ميغابايتات. لو زاد الحجم مستقبلًا يزيد عدد الأجزاء تلقائيًا.
+FATWAS_PARTS_DEFAULT = 2
+MAX_PART_BYTES = 19 * 1024 * 1024  # حدّ أمان تحت 20 ميغا (حجم الملف المضغوط)
 _local_index: List[Dict[str, str]] = []
 
 # روابط قاعدة البيانات الجاهزة (تحتوي على السؤال والجواب الكامل لكل فتوى)
@@ -228,31 +247,144 @@ FATWAS_DB_SOURCES = {
     "فتاوى الدروس": "https://github.com/Alsarmad/binbaz_database/releases/download/v1.0/fatawaa_aldurus.json",
 }
 
-def load_local_index() -> bool:
+
+def _fatwas_part_path(n: int) -> str:
+    return f"fatwas_index_{n}.json.gz"
+
+def _legacy_part_path(n: int) -> str:
+    """الأجزاء القديمة غير المضغوطة (fatwas_index_1.json ...) — للتوافق فقط."""
+    return f"fatwas_index_{n}.json"
+
+def _discover_fatwas_parts() -> List[str]:
+    """يعيد مسارات أجزاء الفهرس الموجودة فعليًا بالترتيب. المضغوطة أولًا، وإلا القديمة غير المضغوطة."""
+    parts = []
+    n = 1
+    while os.path.exists(_fatwas_part_path(n)):
+        parts.append(_fatwas_part_path(n))
+        n += 1
+    if parts:
+        return parts
+    n = 1
+    while os.path.exists(_legacy_part_path(n)):
+        parts.append(_legacy_part_path(n))
+        n += 1
+    return parts
+
+def index_files_exist() -> bool:
+    """هل توجد نسخة محفوظة من الفهرس على القرص (أجزاء، أو الملف القديم الموحّد)؟"""
+    return len(_discover_fatwas_parts()) > 0 or os.path.exists(FATWAS_INDEX_FILE)
+
+def _compact_dumps(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+def _read_json_file(path: str):
+    """يقرأ ملف JSON عاديًا أو مضغوطًا (gzip) — يكتشف النوع من محتوى الملف لا من اسمه."""
+    with open(path, "rb") as f:
+        magic = f.read(2)
+    if magic == b"\x1f\x8b":
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def _split_items_by_size(items: List[dict], n_parts: int) -> List[list]:
+    """يقسم القائمة إلى n_parts مجموعة متتالية متقاربة الحجم (بحسب الحجم الفعلي لا العدد)."""
+    sizes = [len(_compact_dumps(it).encode("utf-8")) + 1 for it in items]
+    total = sum(sizes) or 1
+    target = total / n_parts
+    parts: List[list] = [[] for _ in range(n_parts)]
+    acc = 0
+    idx = 0
+    for it, sz in zip(items, sizes):
+        if idx < n_parts - 1 and acc >= target * (idx + 1):
+            idx += 1
+        parts[idx].append(it)
+        acc += sz
+    return parts
+
+def split_and_save_index():
     """
-    يحمّل الفهرس المحلي من القرص. إن لم يكن الملف موجودًا، ينشئ ملفًا فارغًا بدلاً منه
-    (بدل أن يتوقف البوت بخطأ) ويعيد False ليتم إشعار المشرفين لاحقًا.
+    يحفظ الفهرس (الموجود في الذاكرة) في ملفين مضغوطين: fatwas_index_1.json.gz و fatwas_index_2.json.gz.
+    لو تجاوز أحد الملفين الحد (19 ميغا بعد الضغط) يزيد عدد الأجزاء تلقائيًا ويعيد المحاولة.
+    لا يُنشأ ملف موحّد أبدًا.
     """
     global _local_index
+
+    # حذف الأجزاء السابقة بصيغتيها (مضغوطة وقديمة) — قد يختلف عددها عن العدد الجديد
+    n = 1
+    while os.path.exists(_fatwas_part_path(n)) or os.path.exists(_legacy_part_path(n)):
+        for p in (_fatwas_part_path(n), _legacy_part_path(n)):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        n += 1
+
+    n_parts = FATWAS_PARTS_DEFAULT
+    while True:
+        parts = _split_items_by_size(_local_index, n_parts)
+        paths = []
+        for i, part in enumerate(parts, start=1):
+            path = _fatwas_part_path(i)
+            with gzip.open(path, "wt", encoding="utf-8", compresslevel=6) as f:
+                f.write(_compact_dumps(part))
+            paths.append(path)
+        biggest = max(os.path.getsize(p) for p in paths)
+        if biggest <= MAX_PART_BYTES or n_parts >= 8:
+            break
+        for p in paths:
+            os.remove(p)
+        n_parts += 1
+
+    sizes_mb = " + ".join(f"{os.path.getsize(p) / 1024 / 1024:.1f}MB" for p in paths)
+    logger.info(
+        f"💾 تم حفظ الفهرس في {len(parts)} ملف(ات) مضغوطة: "
+        + " + ".join(str(len(p)) for p in parts) + f" فتوى ({sizes_mb})"
+    )
+
+def load_local_index() -> bool:
+    """
+    يحمّل الفهرس المحلي من القرص من كل الأجزاء (المضغوطة .json.gz أو القديمة .json).
+    للتوافق مع النسخ السابقة: لو وُجدت أجزاء قديمة غير مضغوطة أو الملف الموحّد القديم،
+    تُحمَّل ثم يُحفظ الفهرس فورًا في ملفين مضغوطين. إن لم يوجد شيء، ينشئ ملفين فارغين ويعيد False.
+    """
+    global _local_index
+
+    parts = _discover_fatwas_parts()
+    if parts:
+        try:
+            merged = []
+            for p in parts:
+                merged.extend(_read_json_file(p))
+            _local_index = merged
+            logger.info(f"📂 تم تحميل الفهرس المحلي من {len(parts)} ملف(ات): {len(_local_index)} فتوى")
+            if not parts[0].endswith(".gz"):
+                logger.info("تحويل الأجزاء القديمة إلى الصيغة المضغوطة (ملفان)")
+                split_and_save_index()
+            return True
+        except Exception as e:
+            logger.warning(f"فشل تحميل الفهرس المحلي (أجزاء): {e}")
+            _local_index = []
+            return False
+
     if os.path.exists(FATWAS_INDEX_FILE):
         try:
-            with open(FATWAS_INDEX_FILE, "r", encoding="utf-8") as f:
-                _local_index = json.load(f)
-            logger.info(f"📂 تم تحميل الفهرس المحلي: {len(_local_index)} فتوى")
+            _local_index = _read_json_file(FATWAS_INDEX_FILE)
+            logger.info(f"📂 تم تحميل الفهرس من الملف القديم الموحّد: {len(_local_index)} فتوى — يُحفظ في ملفين الآن")
+            split_and_save_index()
             return True
         except Exception as e:
             logger.warning(f"فشل تحميل الفهرس المحلي: {e}")
             _local_index = []
             return False
-    else:
-        logger.warning("⚠️ ملف fatwas_index.json غير موجود — سيتم إنشاء ملف فارغ والإشعار")
-        _local_index = []
-        try:
-            with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
-                json.dump([], f, ensure_ascii=False)
-        except Exception as e:
-            logger.error(f"فشل إنشاء ملف الفهرس الفارغ: {e}")
-        return False
+
+    logger.warning("⚠️ لا يوجد أي فهرس فتاوى — سيتم إنشاء ملفين فارغين")
+    _local_index = []
+    try:
+        split_and_save_index()
+    except Exception as ex:
+        logger.error(f"فشل إنشاء ملف الفهرس الفارغ: {ex}")
+    return False
 
 def _dedup_key(item: dict, source_name: str = "") -> str:
     """
@@ -272,7 +404,7 @@ def _dedup_key(item: dict, source_name: str = "") -> str:
 def download_and_build_local_index() -> int:
     """
     يحمّل ملفات قاعدة البيانات الجاهزة من GitHub، يدمجها بصيغة موحدة،
-    يحفظها في fatwas_index.json، ويعيد تحميلها في الذاكرة فورًا.
+    يحفظها في ملفي الفهرس المضغوطين، ويعيد تحميلها في الذاكرة فورًا.
     يعيد عدد الفتاوى الكلي بعد الدمج.
     """
     global _local_index
@@ -305,10 +437,8 @@ def download_and_build_local_index() -> int:
             added += 1
         logger.info(f"✅ {name}: {added} فتوى جديدة (من أصل {len(items)} في الملف المصدر)")
 
-    with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
-        json.dump(merged, f, ensure_ascii=False, indent=1)
-
     _local_index = merged
+    split_and_save_index()
     logger.info(f"🎉 تم بناء الفهرس المحلي بالكامل: {len(merged)} فتوى")
     return len(merged)
 
@@ -380,8 +510,7 @@ def crawl_majmou_fatawa(progress_cb=None) -> int:
             progress_cb(page, max_page, added_total)
         time.sleep(0.5)
 
-    with open(FATWAS_INDEX_FILE, "w", encoding="utf-8") as f:
-        json.dump(_local_index, f, ensure_ascii=False, indent=1)
+    split_and_save_index()
 
     logger.info(f"🎉 تم زحف مجموع الفتاوى: {added_total} فتوى جديدة")
     return added_total
@@ -536,38 +665,49 @@ def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional
     logger.info(f"رد Kimi ({reply[:60]}) لم يُطابَق أي عنوان من المرشحين المُرسَلين")
     return None
 
+_gpt_client = None
+
+def _get_gpt_client():
+    """يُنشئ عميل OpenAI مرة واحدة موجّهًا إلى خدمة gpt-api-hoogai (صيغة OpenAI API الرسمية)."""
+    global _gpt_client
+    if _gpt_client is None:
+        _gpt_client = OpenAI(
+            base_url=GPT_BASE_URL,
+            api_key=GPT_API_KEY or "not-needed",  # المكتبة تشترط قيمة غير فارغة حتى لو الخدمة لا تتطلب مفتاحًا
+            timeout=30,
+            max_retries=1,
+        )
+    return _gpt_client
+
 def ai_search_binbaz_title(query: str) -> Optional[str]:
     """
-    يرسل السؤال لواجهة GPT (عبر POST) ليبحث عن فتوى الشيخ ابن باز المناسبة
-    ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
+    يرسل السؤال إلى GPT عبر مكتبة openai (chat.completions) على خدمة gpt-api-hoogai.vercel.app
+    ليبحث عن فتوى الشيخ ابن باز المناسبة ويعيد عنوانها فقط. يعيد العنوان النصي أو None.
     """
+    if not HAS_OPENAI:
+        logger.warning("GPT-search: مكتبة openai غير مثبتة (pip install openai) — تخطي GPT")
+        return None
+
     prompt = (
         f"ابحث عن فتوى الشيخ ابن باز التي تجيب على هذا السؤال: {query}\n"
         "أرسل لي فقط عنوان الفتوى كما هو مكتوب، بلا أي شرح أو نص إضافي. "
         "إن لم تجد فتوى مطابقة فعليًا، أرسل فقط: لا يوجد"
     )
-    endpoint = "https://gpt-api-hoogai.vercel.app/api"
-    payload = {
-        "model": "gpt-5",
-        "system prompt": "أنت مساعد بحث دقيق عن فتاوى الشيخ ابن باز، تجيب بعنوان الفتوى فقط بلا أي إضافة.",
-        "prompt": prompt,
-    }
-
     try:
-        r = requests.post(endpoint, json=payload, timeout=30)
-        r.raise_for_status()
-        try:
-            data = r.json()
-            reply = data.get("answer") or data.get("response") or data.get("result") or data.get("message") or str(data)
-        except ValueError:
-            reply = r.text
-        reply = clean_text(reply)
+        resp = _get_gpt_client().chat.completions.create(
+            model=GPT_MODEL,
+            messages=[
+                {"role": "system", "content": "أنت مساعد بحث دقيق عن فتاوى الشيخ ابن باز، تجيب بعنوان الفتوى فقط بلا أي إضافة."},
+                {"role": "user", "content": prompt},
+            ],
+        )
+        reply = clean_text(resp.choices[0].message.content)
     except Exception as e:
-        logger.warning(f"GPT-search فشل: {e}")
+        logger.warning(f"GPT-search فشل ({type(e).__name__}): {e}")
         return None
 
     if not reply or "لا يوجد" in reply:
-        logger.info(f"🔎 GPT-search: لم يجد فتوى مطابقة (رد: {reply[:100]})")
+        logger.info(f"🔎 GPT-search: لم يجد فتوى مطابقة (رد: {(reply or '')[:100]})")
         return None
 
     logger.info(f"🔎 GPT-search أعاد العنوان: {reply}")
@@ -1019,37 +1159,77 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ========== أوامر المشرفين ==========
 @admin_only
 async def upload_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("📤 أرسل الآن ملف fatwas_index.json ليتم اعتماده كفهرس الفتاوى.")
+    global _awaiting_upload_signal, _last_upload_activity
+    context.user_data["awaiting_json"] = False  # منع التداخل مع /updatefile
     context.user_data["awaiting_fatwas_json"] = True
-    global _awaiting_upload_signal
+    context.user_data["fatwas_upload_buffer"] = []
     _awaiting_upload_signal = True
+    _last_upload_activity = time.time()
+    await update.message.reply_text(
+        "📤 أرسل الآن ملفي الفهرس واحدًا تلو الآخر (fatwas_index_1.json.gz ثم fatwas_index_2.json.gz كما أرسلهما لك البوت).\n"
+        "يُقبل أيضًا ملف .json عادي بشرط ألا يتجاوز 20 ميغا (حد تيليغرام لاستقبال الملفات في البوتات).\n"
+        "بعد إرسال الملفين اكتب /finish_upload_fatwas لاعتمادهما."
+    )
+
+@admin_only
+async def finish_upload_fatwas(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global _local_index, _awaiting_upload_signal
+    if not context.user_data.get("awaiting_fatwas_json"):
+        await update.message.reply_text("لا يوجد رفع قيد الانتظار. ابدأ بـ /upload_fatwas_db أولًا.")
+        return
+    buffer = context.user_data.get("fatwas_upload_buffer") or []
+    if not buffer:
+        await update.message.reply_text("لم يصلني أي ملف بعد. أرسل ملفات الفهرس أولًا ثم أعد هذا الأمر.")
+        return
+
+    # استبعاد التكرار (لو أُرسل جزء مرتين مثلًا)
+    seen = set()
+    merged = []
+    for item in buffer:
+        key = _dedup_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+
+    _local_index = merged
+    await asyncio.to_thread(split_and_save_index)
+    context.user_data["awaiting_fatwas_json"] = False
+    context.user_data["fatwas_upload_buffer"] = []
+    _awaiting_upload_signal = False
+    await update.message.reply_text(
+        f"✅ اكتمل رفع الفهرس. عدد الفتاوى: {len(_local_index)} — محفوظة في {len(_discover_fatwas_parts())} ملفين مضغوطين."
+    )
 
 @admin_only
 async def export_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not os.path.exists(FATWAS_INDEX_FILE) or not _local_index:
+    if not _local_index:
         await update.message.reply_text("⚠️ لا يوجد فهرس محلي حاليًا لتصديره.")
         return
-    await update.message.reply_text(f"⏳ جارٍ إرسال الملف ({len(_local_index)} فتوى)...")
+    await asyncio.to_thread(split_and_save_index)  # ضمان أن الملفات على القرص مطابقة لما في الذاكرة
+    parts = _discover_fatwas_parts()
+    await update.message.reply_text(f"⏳ جارٍ إرسال ملفات الفهرس ({len(parts)} ملف، {len(_local_index)} فتوى إجمالًا)...")
     try:
-        with open(FATWAS_INDEX_FILE, "rb") as f:
-            await update.message.reply_document(
-                document=f,
-                filename="fatwas_index.json",
-                caption=(
-                    "هذا ملف الفهرس الحالي. لجعله دائمًا (لا يُفقد عند إعادة النشر):\n"
-                    "١) نزّل هذا الملف\n"
-                    "٢) ضعه في نفس مجلد bot.py داخل مستودعك على GitHub\n"
-                    "٣) ادفعه (commit + push) وأعد النشر\n"
-                    "بعدها سيكون الفهرس موجودًا تلقائيًا مع كل نشر جديد، بلا حاجة لإعادة السحب."
+        for part_path in parts:
+            size_mb = os.path.getsize(part_path) / 1024 / 1024
+            with open(part_path, "rb") as f:
+                await update.message.reply_document(
+                    document=f, filename=os.path.basename(part_path), caption=f"{size_mb:.1f} ميغا"
                 )
-            )
+        await update.message.reply_text(
+            "هذان ملفا الفهرس الحالي (مضغوطان، وكل منهما أقل من 20 ميغا). لجعلهما دائمين (لا يُفقدان عند إعادة النشر):\n"
+            "١) نزّل الملفين\n"
+            "٢) ضعهما في نفس مجلد bot.py داخل مستودعك على GitHub\n"
+            "٣) ادفعهما وأعد النشر\n"
+            "ولإعادتهما للبوت لاحقًا: /upload_fatwas_db ثم أرسل الملفين ثم /finish_upload_fatwas."
+        )
     except Exception as e:
-        await update.message.reply_text(f"❌ فشل إرسال الملف: {e}")
+        await update.message.reply_text(f"❌ فشل إرسال الملفات: {e}")
 
 @admin_only
 async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
-    if not os.path.exists(FATWAS_INDEX_FILE):
+    # تأكيد وجود ملفات الفهرس قبل البدء (ينشئ ملفين فارغين إن لم يكونا موجودين)
+    if not index_files_exist():
         load_local_index()
 
     starter_id = update.effective_user.id
@@ -1074,8 +1254,8 @@ async def update_fatwas_db(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def update_majmou_fatawa(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # تأكيد وجود ملف الفهرس قبل البدء (ينشئ ملفًا فارغًا إن لم يكن موجودًا)
-    if not os.path.exists(FATWAS_INDEX_FILE):
+    # تأكيد وجود ملفات الفهرس قبل البدء (ينشئ ملفين فارغين إن لم يكونا موجودين)
+    if not index_files_exist():
         load_local_index()
 
     starter_id = update.effective_user.id
@@ -1132,7 +1312,7 @@ async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /users_count - عدد المستخدمين
 /ban_user <id> - حظر مستخدم
 /unban_user <id> - فك الحظر
-/broadcast <نص> - إرسال للجميع
+/broadcast <نص> - إرسال للجميع بعد معاينة (يدعم الروابط والاقتباس)
 /add_users <قائمة> - إضافة مستخدمين من قائمة
 
 💬 الدردشات
@@ -1158,8 +1338,9 @@ async def admin_commands(update: Update, context: ContextTypes.DEFAULT_TYPE):
 /update_fatwas_db - تحميل/تحديث الفهرس من GitHub (نور على الدرب + الدروس + الجامع الكبير)
 /update_majmou_fatawa - زحف قسم "مجموع الفتاوى" مباشرة من الموقع (أبطأ، لكنه يكمّل الفهرس)
 /fatwas_db_status - عرض حالة الفهرس المحلي الحالي
-/export_fatwas_db - تصدير الفهرس الحالي كملف (لرفعه للمستودع فيصبح دائمًا)
-/upload_fatwas_db - رفع ملف فهرس فتاوى جاهز مباشرة (بدل التحميل التلقائي)
+/export_fatwas_db - تصدير الفهرس الحالي كملفات (لرفعها للمستودع فيصبح دائمًا)
+/upload_fatwas_db - بدء رفع ملفات فهرس الفتاوى (أرسل الملفات واحدًا تلو الآخر)
+/finish_upload_fatwas - اعتماد الملفات التي أُرسلت
 
 ℹ️ مساعدة
 /admin - هذه القائمة
@@ -1177,28 +1358,42 @@ async def send_file_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def request_update_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("من فضلك أرسل ملف JSON الجديد الآن.")
+    context.user_data["awaiting_fatwas_json"] = False  # منع التداخل مع /upload_fatwas_db
     context.user_data["awaiting_json"] = True
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global _last_upload_activity
     if not update.effective_user or not is_admin(update.effective_user.id):
         return
 
-    # حالة: رفع ملف فهرس الفتاوى (أولوية، له علامة منفصلة)
+    # حالة: استقبال جزء من ملفات فهرس الفتاوى (يُجمَّع حتى يرسل المشرف /finish_upload_fatwas)
     if context.user_data.get("awaiting_fatwas_json"):
         doc = update.message.document
-        if not doc or not doc.file_name.endswith(".json"):
-            await update.message.reply_text("الملف غير صحيح. يجب أن يكون ملف JSON.")
+        fname = (doc.file_name or "").lower() if doc else ""
+        if not doc or not (fname.endswith(".json") or fname.endswith(".json.gz") or fname.endswith(".gz")):
+            await update.message.reply_text("الملف غير صحيح. أرسل ملف الفهرس بصيغة .json.gz (أو .json).")
             return
+        temp_path = f"uploaded_fatwas_part_{doc.file_unique_id}.tmp"
         try:
             new_file = await doc.get_file()
-            await new_file.download_to_drive(FATWAS_INDEX_FILE)
-            context.user_data["awaiting_fatwas_json"] = False
-            global _awaiting_upload_signal
-            _awaiting_upload_signal = False
-            load_local_index()
-            await update.message.reply_text(f"✅ تم رفع فهرس الفتاوى بنجاح! عدد الفتاوى: {len(_local_index)}")
+            await new_file.download_to_drive(temp_path)
+            part_data = _read_json_file(temp_path)  # يدعم المضغوط والعادي تلقائيًا
+            if not isinstance(part_data, list) or any(not isinstance(x, dict) for x in part_data):
+                raise ValueError("هذا ليس ملف فهرس فتاوى (يجب أن يكون قائمة فتاوى).")
+            buffer = context.user_data.setdefault("fatwas_upload_buffer", [])
+            buffer.extend(part_data)
+            _last_upload_activity = time.time()
+            await update.message.reply_text(
+                f"✅ استُلم هذا الملف ({len(part_data)} فتوى). المجموع حتى الآن: {len(buffer)}.\n"
+                "أرسل الملف الثاني، أو اكتب /finish_upload_fatwas لاعتماد كل ما وصل."
+            )
         except Exception as e:
-            await update.message.reply_text(f"فشل في رفع الملف: {e}")
+            await update.message.reply_text(f"فشل في معالجة هذا الملف: {e}")
+        finally:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
         return
 
     if not context.user_data.get("awaiting_json"):
@@ -1314,24 +1509,190 @@ async def unban_user(update, context):
         await update.message.reply_text("تم فك الحظر.")
     else: await update.message.reply_text("المستخدم غير محظور.")
 
+_BROADCAST_CMD_RE = re.compile(r"^/broadcast(?:@\w+)?\s*", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r'\[([^\]\n]+)\]\((https?://[^\s)"<>]+)\)')
+
+def _broadcast_payload(message):
+    """
+    يجهّز رسالة الإرسال للجميع. يعيد (html_text, plain_text).
+    يدعم:
+    • التنسيق الذي يضعه المشرف بنفسه في تيليغرام (رابط مخفي خلف نص، اقتباس، عريض، مائل ...) لأنه يُقرأ من كيانات الرسالة.
+    • الكتابة السريعة: [النص](الرابط) لرابط خلف نص، وسطر يبدأ بعلامة > لاقتباس (الأسطر المتتالية تُدمج في اقتباس واحد).
+    • الروابط الصريحة https://... تتحول إلى روابط تلقائيًا من تيليغرام.
+    """
+    raw = message.text or ""
+    plain_text = _BROADCAST_CMD_RE.sub("", raw, count=1).strip()
+    try:
+        html_text = message.text_html  # يحوّل كيانات الرسالة إلى HTML مع تهريب الرموز الخاصة
+    except Exception:
+        html_text = html_lib.escape(raw)
+    html_text = _BROADCAST_CMD_RE.sub("", html_text, count=1).strip()
+
+    # [نص](رابط) → <a href="رابط">نص</a>
+    html_text = _MD_LINK_RE.sub(lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', html_text)
+
+    # أسطر الاقتباس: "> نص" (بعد التهريب تصبح &gt;)
+    out_lines = []
+    quote_buf = []
+    def flush_quote():
+        if quote_buf:
+            out_lines.append("<blockquote>" + "\n".join(quote_buf) + "</blockquote>")
+            quote_buf.clear()
+    for line in html_text.split("\n"):
+        m = re.match(r"^\s*&gt;\s?(.*)$", line)
+        if m:
+            quote_buf.append(m.group(1))
+        else:
+            flush_quote()
+            out_lines.append(line)
+    flush_quote()
+    html_text = "\n".join(out_lines)
+    return html_text, plain_text
+
+async def _broadcast_send_one(bot, uid, html_text, plain_text, state):
+    """يرسل بتنسيق HTML؛ لو رفضه تيليغرام (وسوم غير صالحة) يتحول لنص عادي لكل الباقين."""
+    if state["html"]:
+        try:
+            await bot.send_message(chat_id=uid, text=html_text, parse_mode=ParseMode.HTML)
+            return
+        except BadRequest as e:
+            if "parse entities" not in str(e).lower() and "can't parse" not in str(e).lower():
+                raise
+            state["html"] = False
+            state["fell_back"] = True
+            logger.warning(f"تنسيق HTML مرفوض، التحويل إلى نص عادي: {e}")
+    await bot.send_message(chat_id=uid, text=plain_text)
+
+BROADCAST_PENDING_TTL = 15 * 60  # صلاحية المعاينة: 15 دقيقة
+
+def _broadcast_markup(token: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ إرسال", callback_data=f"bc_send:{token}"),
+        InlineKeyboardButton("❌ إلغاء", callback_data=f"bc_cancel:{token}"),
+    ]])
+
 @admin_only
 async def broadcast(update, context):
-    if not context.args: return await update.message.reply_text("استخدم: /broadcast النص")
-    text = " ".join(context.args)
+    """الخطوة 1: يعرض معاينة الرسالة كما سيراها المستخدمون، مع زرَّي إرسال وإلغاء. لا يُرسَل شيء قبل الضغط على إرسال."""
+    html_text, plain_text = _broadcast_payload(update.message)
+    if not plain_text:
+        return await update.message.reply_text(
+            "استخدم: /broadcast النص\n\n"
+            "• رابط خلف كلمة: [اضغط هنا](https://example.com)\n"
+            "• اقتباس: ابدأ السطر بعلامة >\n"
+            "• أو نسّق الرسالة بنفسك في تيليغرام (رابط، اقتباس، عريض) وسيُرسَل كما هو.\n\n"
+            "ستظهر لك معاينة قبل الإرسال."
+        )
+
+    visible_len = len(html_lib.unescape(re.sub(r"<[^>]+>", "", html_text)))
+    if visible_len > 4096:
+        return await update.message.reply_text(
+            f"⚠️ الرسالة طويلة ({visible_len} حرفًا) والحد الأقصى في تيليغرام 4096. اختصرها وأعد المحاولة."
+        )
+
     users = load_data().get("users", [])
-    sent = 0
-    for uid in users:
+    if not users:
+        return await update.message.reply_text("لا يوجد مستخدمون مسجلون بعد.")
+
+    # المعاينة نفسها: بنفس طريقة الإرسال الفعلية (HTML، وإن رُفض فنص عادي)
+    use_html = True
+    try:
+        await update.message.reply_text(html_text, parse_mode=ParseMode.HTML)
+    except BadRequest as e:
+        if "parse entities" not in str(e).lower() and "can't parse" not in str(e).lower():
+            return await update.message.reply_text(f"❌ تعذّر عرض المعاينة: {e}")
+        use_html = False
+        await update.message.reply_text(plain_text)
+
+    token = str(update.message.message_id)
+    context.user_data["pending_broadcast"] = {
+        "token": token, "html": html_text, "plain": plain_text, "use_html": use_html, "ts": time.time(),
+    }
+    note = f"👆 هذه معاينة الرسالة. ستُرسل إلى {len(users)} مستخدم."
+    if not use_html:
+        note += "\n⚠️ التنسيق غير صالح (وسوم خاطئة)، لذلك ستُرسل كنص عادي بلا روابط مخفية أو اقتباس."
+    note += "\nاضغط إرسال للتأكيد أو إلغاء."
+    await update.message.reply_text(note, reply_markup=_broadcast_markup(token))
+
+async def _run_broadcast(bot, pending: dict, progress_cb=None) -> str:
+    """الخطوة 2: الإرسال الفعلي لكل المستخدمين. يعيد نص التقرير النهائي."""
+    users = list(load_data().get("users", []))
+    state = {"html": bool(pending["use_html"]), "fell_back": False}
+    html_text, plain_text = pending["html"], pending["plain"]
+    sent = blocked = failed = 0
+    for i, uid in enumerate(users, start=1):
         try:
-            await context.bot.send_message(
-                chat_id=uid,
-                text=text,
-                parse_mode="Markdown"
-            )
+            await _broadcast_send_one(bot, uid, html_text, plain_text, state)
             sent += 1
-            await asyncio.sleep(0.05)
+        except RetryAfter as e:
+            # حدّ السرعة من تيليغرام: ننتظر ثم نعيد المحاولة مرة واحدة
+            await asyncio.sleep(float(e.retry_after) + 1)
+            try:
+                await _broadcast_send_one(bot, uid, html_text, plain_text, state)
+                sent += 1
+            except Exception as e2:
+                failed += 1
+                logger.warning(f"فشل إرسال إلى {uid} بعد إعادة المحاولة: {e2}")
+        except Forbidden:
+            blocked += 1  # المستخدم أوقف البوت أو حظره
         except Exception as e:
+            failed += 1
             logger.warning(f"فشل إرسال إلى {uid}: {e}")
-    await update.message.reply_text(f"تم الإرسال إلى {sent} مستخدم.")
+        await asyncio.sleep(0.05)
+        if progress_cb and i % 100 == 0:
+            try:
+                await progress_cb(f"⏳ تم التعامل مع {i} من {len(users)}...")
+            except Exception:
+                pass
+
+    msg = f"✅ تم الإرسال إلى {sent} مستخدم."
+    if blocked:
+        msg += f"\n🚫 أوقفوا البوت أو حظروه: {blocked}"
+    if failed:
+        msg += f"\n⚠️ فشل لأسباب أخرى: {failed} (التفاصيل في السجل)"
+    if state["fell_back"]:
+        msg += "\nℹ️ تعذّر قراءة التنسيق (وسوم غير صالحة)، فأُرسلت الرسالة كنص عادي بلا روابط مخفية أو اقتباس."
+    return msg
+
+async def broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """أزرار المعاينة: إرسال / إلغاء."""
+    q = update.callback_query
+    if not q:
+        return
+    if not q.from_user or not is_admin(q.from_user.id):
+        await q.answer("هذا الزر للمشرفين فقط.", show_alert=True)
+        return
+
+    action, _, token = (q.data or "").partition(":")
+    pending = context.user_data.get("pending_broadcast")
+    if (not pending or pending.get("token") != token
+            or time.time() - pending.get("ts", 0) > BROADCAST_PENDING_TTL):
+        await q.answer("انتهت صلاحية هذه المعاينة. أعد كتابة /broadcast.", show_alert=True)
+        try:
+            await q.edit_message_text("⌛ انتهت صلاحية هذه المعاينة.")
+        except Exception:
+            pass
+        return
+
+    if action == "bc_cancel":
+        context.user_data.pop("pending_broadcast", None)
+        await q.answer("تم الإلغاء")
+        await q.edit_message_text("❌ تم إلغاء الإرسال، ولم تُرسل أي رسالة.")
+        return
+
+    # إرسال: نحذف الطلب المعلّق أولًا حتى لا يُرسَل مرتين لو ضُغط الزر أكثر من مرة
+    context.user_data.pop("pending_broadcast", None)
+    await q.answer("بدأ الإرسال...")
+    await q.edit_message_text("⏳ جارٍ الإرسال...")
+
+    async def progress(text):
+        await q.edit_message_text(text)
+
+    result = await _run_broadcast(context.bot, pending, progress_cb=progress)
+    try:
+        await q.edit_message_text(result)
+    except Exception:
+        await context.bot.send_message(chat_id=q.message.chat_id, text=result)
 
 # ====================================================================
 # 1. THREADED ASYNC INITIALIZATION ENGINE FOR THE TELEGRAM BOT
@@ -1339,6 +1700,8 @@ async def broadcast(update, context):
 
 # علامة عامة: هل استُلم رفع يدوي لفهرس الفتاوى أثناء فترة الانتظار عند الإقلاع؟
 _awaiting_upload_signal = False
+# وقت آخر نشاط رفع يدوي للفهرس (يُمدِّد مهلة الانتظار طالما المشرف يرسل ملفات)
+_last_upload_activity = 0.0
 
 def run_telegram_bot():
     """Initializes and isolates the asynchronous event loop environment for your bot."""
@@ -1362,6 +1725,7 @@ def run_telegram_bot():
     bot_app.add_handler(CommandHandler("fatwas_db_status", fatwas_db_status))
     bot_app.add_handler(CommandHandler("export_fatwas_db", export_fatwas_db))
     bot_app.add_handler(CommandHandler("upload_fatwas_db", upload_fatwas_db))
+    bot_app.add_handler(CommandHandler("finish_upload_fatwas", finish_upload_fatwas))
     bot_app.add_handler(CommandHandler("sendfile", send_file_cmd))
     bot_app.add_handler(CommandHandler("updatefile", request_update_file))
     bot_app.add_handler(CommandHandler("add_users", add_users))
@@ -1376,6 +1740,7 @@ def run_telegram_bot():
     bot_app.add_handler(CommandHandler("ban_user", ban_user))
     bot_app.add_handler(CommandHandler("unban_user", unban_user))
     bot_app.add_handler(CommandHandler("broadcast", broadcast))
+    bot_app.add_handler(CallbackQueryHandler(broadcast_callback, pattern=r"^bc_(send|cancel):"))
     bot_app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     bot_app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.ChatType.CHANNEL, handle_question))
@@ -1392,28 +1757,29 @@ def run_telegram_bot():
         # لو رفع أحد المشرفين ملفًا يدويًا (عبر /upload_fatwas_db) خلال هذه المدة،
         # نُلغي التحميل التلقائي. وإلا (بعد 10 دقائق بلا رفع)، نحمّله تلقائيًا كالمعتاد.
         if not _local_index:
-            global _awaiting_upload_signal
+            global _awaiting_upload_signal, _last_upload_activity
             _awaiting_upload_signal = True
+            _last_upload_activity = time.time()
             await notify_admins(
                 app_instance.bot,
-                "⚠️ لم يتم العثور على ملف قاعدة بيانات الفتاوى (fatwas_index.json).\n"
-                "هل تريد رفع ملف فهرس جاهز؟ أرسل /upload_fatwas_db ثم أرفق الملف خلال 10 دقائق.\n"
-                "إن لم يصل أي ملف خلال هذه المدة، سيتم تحميل الفهرس تلقائيًا من المصادر المعتادة."
+                "⚠️ لم يتم العثور على ملفي فهرس الفتاوى (fatwas_index_1.json.gz و fatwas_index_2.json.gz).\n"
+                "هل تريد رفعهما جاهزين؟ أرسل /upload_fatwas_db ثم أرسل الملفين واحدًا تلو الآخر ثم /finish_upload_fatwas.\n"
+                "إن لم يصل أي نشاط خلال 10 دقائق، سيتم تحميل الفهرس تلقائيًا من المصادر المعتادة."
             )
 
             async def _wait_then_maybe_auto_rebuild():
                 global _awaiting_upload_signal
-                waited = 0
                 check_interval = 15
-                max_wait = 600  # 10 دقائق
-                while waited < max_wait:
+                max_idle = 600  # 10 دقائق بلا أي نشاط رفع
+                while True:
                     await asyncio.sleep(check_interval)
-                    waited += check_interval
                     if _local_index or not _awaiting_upload_signal:
-                        logger.info("تم رفع ملف الفتاوى يدويًا خلال فترة الانتظار — إلغاء التحميل التلقائي")
+                        logger.info("تم رفع ملفات الفتاوى يدويًا — إلغاء التحميل التلقائي")
                         return
+                    if time.time() - _last_upload_activity >= max_idle:
+                        break
 
-                # انتهت الـ 10 دقائق بلا رفع يدوي → التحميل التلقائي كالمعتاد
+                # انتهت المهلة بلا رفع يدوي → التحميل التلقائي كالمعتاد
                 _awaiting_upload_signal = False
                 try:
                     count = await asyncio.to_thread(download_and_build_local_index)
