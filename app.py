@@ -45,7 +45,7 @@ asyncio.set_event_loop(loop)
 
 
 # ========== CONFIG ========== 
-BOT_TOKEN = "8805438377:AAGq8SzkRmbweSGbKqShFQrZriIpW1G5U0I"
+BOT_TOKEN = "8805438377:AAH2zS4gqMNcmUvzq8B3M328P57RF3ClE68"
 DEEPSEEK_API_KEY = ""
 # واجهة GPT بصيغة OpenAI (المسار: GPT_BASE_URL + /chat/completions). المفتاح اختياري: اتركه فارغًا إن لم يُطلب.
 GPT_BASE_URL = "https://gpt-api-hoogai.vercel.app/v1"
@@ -310,6 +310,10 @@ def split_and_save_index():
     """
     global _local_index
 
+    _local_index, removed_dups = _dedupe_index(_local_index)
+    if removed_dups:
+        logger.info(f"🧹 حُذفت {removed_dups} فتوى مكررة قبل حفظ الفهرس")
+
     # حذف الأجزاء السابقة بصيغتيها (مضغوطة وقديمة) — قد يختلف عددها عن العدد الجديد
     n = 1
     while os.path.exists(_fatwas_part_path(n)) or os.path.exists(_legacy_part_path(n)):
@@ -356,10 +360,11 @@ def load_local_index() -> bool:
             merged = []
             for p in parts:
                 merged.extend(_read_json_file(p))
-            _local_index = merged
+            _local_index, removed_dups = _dedupe_index(merged)
             logger.info(f"📂 تم تحميل الفهرس المحلي من {len(parts)} ملف(ات): {len(_local_index)} فتوى")
-            if not parts[0].endswith(".gz"):
-                logger.info("تحويل الأجزاء القديمة إلى الصيغة المضغوطة (ملفان)")
+            if removed_dups:
+                logger.info(f"🧹 حُذفت {removed_dups} فتوى مكررة كانت في الملفات — يُعاد حفظ الفهرس نظيفًا")
+            if removed_dups or not parts[0].endswith(".gz") or len(parts) != FATWAS_PARTS_DEFAULT:
                 split_and_save_index()
             return True
         except Exception as e:
@@ -386,22 +391,64 @@ def load_local_index() -> bool:
         logger.error(f"فشل إنشاء ملف الفهرس الفارغ: {ex}")
     return False
 
-def _dedup_key(item: dict, source_name: str = "") -> str:
-    """
-    مفتاح فريد لمنع تكرار الفتاوى في الفهرس. يعتمد على الرابط أولًا،
-    وإن كان فارغًا (كما يحدث أحيانًا في بيانات المصدر) يعتمد على مُعرّف
-    الفتوى + المصدر بدل الرابط، لتفادي دمج فتاوى مختلفة عن طريق الخطأ.
-    """
-    link = (item.get("link") or item.get("url") or "").strip()
-    if link:
-        return link
-    fid = item.get("id")
-    if fid is not None:
-        return f"id:{source_name}:{fid}"
-    # كحل أخير: العنوان + بداية السؤال (نادر الحدوث)
-    return f"title:{item.get('title', '')}:{(item.get('question') or '')[:50]}"
+INDEX_BUILD_LOCK = threading.Lock()  # يمنع تشغيل أكثر من عملية بناء/زحف للفهرس في الوقت نفسه
 
-def download_and_build_local_index() -> int:
+def _canon_url(url) -> str:
+    """مفتاح موحّد للرابط: رقم الفتوى إن وُجد (/fatwas/123/...) وإلا الرابط مطبَّعًا. يعيد '' لو فارغ."""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    try:
+        path = unquote(urlparse(u).path)
+    except Exception:
+        path = u
+    m = re.search(r"/fatwas/(\d+)", path)
+    if m:
+        return f"fatwa:{m.group(1)}"
+    return "url:" + u.lower().split("#")[0].split("?")[0].rstrip("/")
+
+def _item_key(item: dict) -> str:
+    """
+    مفتاح فريد لمنع تكرار الفتاوى. نفس المفتاح يُستعمل للفتاوى الجديدة والمخزَّنة سابقًا،
+    فلا يتكرر البند حتى لو كان رابطه فارغًا (يُعتمد حينها على العنوان + بداية السؤال).
+    """
+    k = _canon_url(item.get("url") or item.get("link"))
+    if k:
+        return k
+    t = normalize_arabic(item.get("title") or "")
+    q = normalize_arabic(item.get("question") or "")[:80]
+    if t or q:
+        return f"tq:{t}|{q}"
+    return ""
+
+def _dedup_key(item: dict, source_name: str = "") -> str:
+    k = _item_key(item)
+    if k:
+        return k
+    fid = item.get("id")
+    return f"id:{source_name}:{fid}" if fid is not None else ""
+
+def _dedupe_index(items: List[dict]):
+    """يزيل الفتاوى المكررة (يُبقي أول ظهور، ويفضّل النسخة التي فيها جواب كامل). يعيد (القائمة, عدد المحذوف)."""
+    seen: Dict[str, int] = {}
+    out: List[dict] = []
+    removed = 0
+    for it in items:
+        k = _item_key(it)
+        if not k:
+            out.append(it)
+            continue
+        if k in seen:
+            removed += 1
+            prev = out[seen[k]]
+            if not (prev.get("answer") or "").strip() and (it.get("answer") or "").strip():
+                out[seen[k]] = it
+            continue
+        seen[k] = len(out)
+        out.append(it)
+    return out, removed
+
+def _download_and_build_impl() -> int:
     """
     يحمّل ملفات قاعدة البيانات الجاهزة من GitHub، يدمجها بصيغة موحدة،
     يحفظها في ملفي الفهرس المضغوطين، ويعيد تحميلها في الذاكرة فورًا.
@@ -410,6 +457,7 @@ def download_and_build_local_index() -> int:
     global _local_index
     merged = list(_local_index)  # الحفاظ على أي بيانات موجودة مسبقًا (مثلًا من زحف مجموع الفتاوى)
     existing_keys = {_dedup_key(item) for item in merged}
+    existing_keys.discard("")
 
     for name, url in FATWAS_DB_SOURCES.items():
         logger.info(f"⬇️ تحميل: {name} من {url}")
@@ -424,7 +472,7 @@ def download_and_build_local_index() -> int:
         added = 0
         for item in items:
             key = _dedup_key(item, source_name=name)
-            if key in existing_keys:
+            if key and key in existing_keys:
                 continue
             merged.append({
                 "title": item.get("title", ""),
@@ -433,7 +481,8 @@ def download_and_build_local_index() -> int:
                 "url": item.get("link", ""),
                 "audio": item.get("audio"),
             })
-            existing_keys.add(key)
+            if key:
+                existing_keys.add(key)
             added += 1
         logger.info(f"✅ {name}: {added} فتوى جديدة (من أصل {len(items)} في الملف المصدر)")
 
@@ -442,7 +491,7 @@ def download_and_build_local_index() -> int:
     logger.info(f"🎉 تم بناء الفهرس المحلي بالكامل: {len(merged)} فتوى")
     return len(merged)
 
-def crawl_majmou_fatawa(progress_cb=None) -> int:
+def _crawl_majmou_impl(progress_cb=None) -> int:
     """
     يزحف مباشرة على قسم 'مجموع الفتاوى' (kind=1) من موقع binbaz.org.sa
     — القسم الوحيد غير المتوفر في قاعدة بيانات GitHub الجاهزة.
@@ -451,7 +500,7 @@ def crawl_majmou_fatawa(progress_cb=None) -> int:
     عند الحاجة الفعلية (عند تطابق سؤال المستخدم مع هذه الفتوى تحديدًا).
     """
     global _local_index
-    existing_urls = {item.get("url") for item in _local_index}
+    existing_urls = {_canon_url(item.get("url")) for item in _local_index}
     added_total = 0
 
     try:
@@ -487,7 +536,7 @@ def crawl_majmou_fatawa(progress_cb=None) -> int:
             href = link["href"]
             if href.startswith("/"):
                 href = BINBAZ_BASE + href
-            if href in existing_urls:
+            if _canon_url(href) in existing_urls:
                 continue
 
             question = ""
@@ -503,7 +552,7 @@ def crawl_majmou_fatawa(progress_cb=None) -> int:
                 hops += 1
 
             _local_index.append({"title": title, "question": question, "answer": "", "url": href, "audio": None})
-            existing_urls.add(href)
+            existing_urls.add(_canon_url(href))
             added_total += 1
 
         if progress_cb and page % 20 == 0:
@@ -514,6 +563,20 @@ def crawl_majmou_fatawa(progress_cb=None) -> int:
 
     logger.info(f"🎉 تم زحف مجموع الفتاوى: {added_total} فتوى جديدة")
     return added_total
+
+def _with_index_lock(fn, *args, **kwargs):
+    if not INDEX_BUILD_LOCK.acquire(blocking=False):
+        raise RuntimeError("هناك عملية بناء أخرى للفهرس قيد التنفيذ الآن. انتظر حتى تنتهي ثم أعد المحاولة.")
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        INDEX_BUILD_LOCK.release()
+
+def download_and_build_local_index() -> int:
+    return _with_index_lock(_download_and_build_impl)
+
+def crawl_majmou_fatawa(progress_cb=None) -> int:
+    return _with_index_lock(_crawl_majmou_impl, progress_cb)
 
 def normalize_arabic(text: str) -> str:
     """تطبيع النص العربي لتحسين دقة المطابقة: إزالة التشكيل، توحيد الألف والهمزات والتاء المربوطة."""
@@ -657,6 +720,12 @@ def ai_pick_fatwa_kimi(query: str, candidates: List[Dict[str, str]]) -> Optional
         if score > best_score:
             best_score = score
             best_item = c
+
+    if (not best_item or best_score < 80) and len(reply_norm) >= 10:
+        # رد مقطوع (يحدث أحيانًا): نقبله إن كان بداية عنوان مرشح واحد فقط
+        prefixed = [c for c in chosen_candidates if normalize_arabic(c.get("title", "")).startswith(reply_norm)]
+        if len(prefixed) == 1:
+            best_item, best_score = prefixed[0], 100
 
     if best_item and best_score >= 80:
         logger.info(f"🤖 Kimi اختار: {best_item.get('title')} (تطابق {best_score:.0f}%)")
@@ -1181,6 +1250,9 @@ async def finish_upload_fatwas(update: Update, context: ContextTypes.DEFAULT_TYP
     if not buffer:
         await update.message.reply_text("لم يصلني أي ملف بعد. أرسل ملفات الفهرس أولًا ثم أعد هذا الأمر.")
         return
+    if INDEX_BUILD_LOCK.locked():
+        await update.message.reply_text("⚠️ هناك عملية بناء للفهرس قيد التنفيذ الآن. انتظر حتى تنتهي ثم أعد /finish_upload_fatwas.")
+        return
 
     # استبعاد التكرار (لو أُرسل جزء مرتين مثلًا)
     seen = set()
@@ -1284,7 +1356,15 @@ async def update_majmou_fatawa(update: Update, context: ContextTypes.DEFAULT_TYP
 async def fatwas_db_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     count = len(_local_index)
     if count:
-        await update.message.reply_text(f"📂 الفهرس المحلي محمّل حاليًا: {count} فتوى.")
+        with_answer = sum(1 for it in _local_index if (it.get("answer") or "").strip())
+        text = (
+            f"📂 الفهرس المحلي محمّل حاليًا: {count} فتوى.\n"
+            f"• بجواب كامل: {with_answer}\n"
+            f"• بعنوان وسؤال فقط (يُجلب جوابها من الموقع عند الحاجة): {count - with_answer}"
+        )
+        if INDEX_BUILD_LOCK.locked():
+            text += "\n⏳ عملية بناء للفهرس جارية الآن، وقد يتغير العدد."
+        await update.message.reply_text(text)
     else:
         await update.message.reply_text("⚠️ لا يوجد فهرس محلي محمّل. استخدم /update_fatwas_db لبنائه.")
 
@@ -1781,6 +1861,9 @@ def run_telegram_bot():
 
                 # انتهت المهلة بلا رفع يدوي → التحميل التلقائي كالمعتاد
                 _awaiting_upload_signal = False
+                if _local_index or INDEX_BUILD_LOCK.locked():
+                    logger.info("الفهرس موجود أو هناك بناء يدوي جارٍ — إلغاء التحميل التلقائي لتفادي التكرار")
+                    return
                 try:
                     count = await asyncio.to_thread(download_and_build_local_index)
                     await notify_admins(app_instance.bot, f"✅ إعادة البناء التلقائي (الجزء السريع): {count} فتوى.")
