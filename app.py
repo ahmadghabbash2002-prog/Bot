@@ -45,15 +45,15 @@ asyncio.set_event_loop(loop)
 
 
 # ========== CONFIG ========== 
-BOT_TOKEN = "8805438377:AAH2zS4gqMNcmUvzq8B3M328P57RF3ClE68"
+BOT_TOKEN = "8803ClE68"
 DEEPSEEK_API_KEY = ""
 # واجهة GPT بصيغة OpenAI (المسار: GPT_BASE_URL + /chat/completions). المفتاح اختياري: اتركه فارغًا إن لم يُطلب.
-GPT_BASE_URL = "https://gpt-api-hoogai.vercel.app/v1"
+GPT_BASE_URL = "https://gptl.app/v1"
 GPT_API_KEY = ""
 GPT_MODEL = "gpt-5"
-OWNER_ID = 7517892177
-PROTECTED_ADMIN_ID = 8518959681
-BOT_USERNAME = "A_222h2bot"
+OWNER_ID = 75
+PROTECTED_ADMIN_ID = 85
+BOT_USERNAME = "A_22bot"
 
 DATA_FILE = "usyyebeisozndndhdid9e.json"
 BINBAZ_BASE = "https://binbaz.org.sa"
@@ -85,9 +85,9 @@ session.headers.update({
 # ========== DATA HANDLING ==========
 def default_channels() -> List[List[str]]:
     return [
-    ["قناتنا لنشر الفوائد 🌱", "https://t.me/a_222h3"],
-    ["قناتنا لنشر الكتب الإسلامية 📚", "https://t.me/Islamic_bookssss"],
-    ["قناتنا لنشر شروحات الكتب 📚", "https://t.me/a_222v"],
+    ["قناتنا لنشر الفوائد 🌱", "https://t2h3"],
+    ["قناتنا لنشر الكتب الإسلامية 📚", "https://t.meamic_bookssss"],
+    ["قناتنا لنشر شروحات الكتب 📚", "https://t.me/_222v"],
 ]
 
 def load_data() -> dict:
